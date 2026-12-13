@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -49,13 +50,18 @@ func cmdDoctor(a *App) error {
 	check("git", err, gitPath)
 	ghPath, ghErr := lookPath("gh")
 	check("gh", ghErr, ghPath)
+	in, lerr := a.load()
 	if ghErr == nil {
 		check("gh auth", a.GH.AuthStatus(), "logged in")
 	} else {
 		check("gh auth", fmt.Errorf("skipped (gh not installed)"), "")
 	}
+	if ghErr != nil {
+		check("gh attach", fmt.Errorf("skipped (gh not installed)"), "")
+	} else if a.doctorGHAttach(in, lerr == nil, check) {
+		failed++
+	}
 
-	in, lerr := a.load()
 	switch {
 	case lerr != nil:
 		// Not fatal: doctor is useful before init. Check the repo's default base instead.
@@ -94,6 +100,30 @@ func cmdDoctor(a *App) error {
 		return fmt.Errorf("%d check(s) failed", failed)
 	}
 	return nil
+}
+
+// doctorGHAttach prints the `gh attach` line: whether the installed gh's
+// `pr comment` has --attach, which evidence publishing needs. An old gh is a
+// failure only when a live PR of the initiative has audit evidence and
+// publishing is on; otherwise it only warns. It reports whether it counted a
+// failure. loaded is false when no initiative could be loaded (in is ignored).
+func (a *App) doctorGHAttach(in *plan.Initiative, loaded bool, check func(string, error, string)) bool {
+	const name = "gh attach"
+	const msg = "gh has no --attach; upgrade to gh 2.107.0 or later to publish evidence"
+	ok, err := a.GH.SupportsAttach()
+	switch {
+	case err != nil:
+		check(name, fmt.Errorf("can't probe gh: %v", err), "")
+		return true
+	case ok:
+		check(name, nil, "pr comment --attach available")
+		return false
+	case loaded && usesEvidence(in) && in.Config.PublishEvidence():
+		check(name, errors.New(msg), "")
+		return true
+	}
+	a.out("⚠ %-14s %s (only needed for PRs with audit evidence)", name, msg)
+	return false
 }
 
 func (a *App) agentTeamsEnabled() error {
