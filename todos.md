@@ -12,7 +12,7 @@ Feedback from the audit-evidence initiative (2026-11-04, PRs #9–#12).
 
 ## prstk changes
 
-- [x] **Audit evidence never reaches GitHub.** It lives only on the local board and in `_archive`, and `gh` can't upload images. For evidence that others can audit, consider pushing captures to an orphan branch (e.g. `prstk-evidence`) and linking them from the PR body or a comment. Decide this before other work on evidence. *(#18: `prstk evidence publish`, run by `prstk ready`; `evidence_publish: false` turns it off)*
+- [x] **Audit evidence never reaches GitHub.** It lives only on the local board and in `_archive`, and `gh` can't upload images. For evidence that others can audit, consider pushing captures to an orphan branch (e.g. `prstk-evidence`) and linking them from the PR body or a comment. Decide this before other work on evidence. *(#18: `prstk evidence publish`, run by `prstk ready`; `evidence_publish: false` turns it off. Superseded by the gh-attach-evidence initiative: captures are now uploaded with `gh pr comment --attach` instead of an orphan branch.)*
 - [x] **Workers' first push always fails with "no upstream".** `ensureBranch` creates branches with `--no-track`, so all four workers had to `git push -u`. Either have `prstk assign` set the upstream, or say `git push -u origin <branch>` in `agents/prstk-worker.md`. *(#14: both)*
 - [x] **Let prstk dogfood its own changes.** The no-reinstall-mid-run rule meant PR 03 (board UI) couldn't carry before/after evidence. Consider a supported dev-binary override (e.g. `PRSTK_BIN`) that the director and workers both use for one initiative. *(#17)*
 - [x] **"Approved with nits" verdict.** 04's second round was a one-word fix. A verdict that approves while handing small fixes to the still-assigned worker would save a full round trip (the director can't edit code). *(#15, which also added a verdict gate and an unpushed-commits check to `ready`)*
@@ -35,7 +35,7 @@ From the todo-followups initiative (2026-11-06, PRs #13–#18).
 ## prstk changes
 
 - [ ] **Tie an approval to the commit it approved.** `prstk ready` can't tell commits pushed with `prstk open` after an approval (with no new review round) from the approved ones: the latest round still reads `approved`. Record the approved HEAD sha in the `### Round N` entry and have `ready` (and the after-evidence gate) refuse when HEAD differs. Noted in #15's review.
-- [ ] **Evidence branch cleanup.** `prstk-evidence` only grows, and nothing prunes it. Old links are pinned to commits, so deleting the branch (or rewriting it) breaks the images on every past PR's comment; the local captures in `_archive` survive. If it's ever needed: a human-run `prstk evidence prune` that recreates the branch with only open PRs' evidence and rewrites those PRs' comments. Destructive by design; never automatic.
+- [x] **Evidence branch cleanup.** Obsolete: evidence is now uploaded as PR attachments, so there's no `prstk-evidence` branch to prune. The human may delete the old branch; that breaks images only in PR comments published before the gh-attach-evidence change. *(gh-attach-evidence)*
 - [ ] **Fix the vhs template** (`docs/evidence/vhs-capture.tape` + `docs/evidence/README.md`), from #16's first real run:
   - `sed 's/before/after/g'` also rewrites "before" inside paths; suggest a phase variable or a narrower substitution.
   - A second working directory needs its own `Hide` / `cd` / `Show` block; add an example.
@@ -45,7 +45,7 @@ From the todo-followups initiative (2026-11-06, PRs #13–#18).
 
 ## One-off
 
-- [ ] **First real publish.** #18 has only run against a fake GitHub in tests. On the next evidence PR, check that the `prstk-evidence` branch and the PR comment come out as expected and that the images render.
+- [ ] **First real publish.** The attachment publish has only run against a fake `gh` in tests. On the next evidence PR, check that `prstk ready` uploads the attachments, that the new evidence comment replaces the old one, and that the images (and a video, if any) render. Reworded for the attachment path (`gh pr comment --attach`); until then it has only run against a fake `gh`.
 
 ---
 
