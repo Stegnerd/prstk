@@ -1,8 +1,8 @@
 package cli
 
 import (
+	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,17 +27,6 @@ func readyEv(t *testing.T) *env {
 	return e
 }
 
-const evBranch = "prstk-evidence"
-
-// remoteGit runs git in the bare origin.
-func (e *env) remoteGit(args ...string) string { return git(e.t, e.remote, args...) }
-
-func (e *env) remoteTip() string { return e.remoteGit("rev-parse", evBranch) }
-
-func (e *env) remoteFiles(rev string) []string {
-	return strings.Split(e.remoteGit("ls-tree", "-r", "--name-only", rev), "\n")
-}
-
 func (e *env) evComments(n int) []string {
 	var out []string
 	for _, c := range e.gh.IssueComments[n] {
@@ -46,15 +35,27 @@ func (e *env) evComments(n int) []string {
 	return out
 }
 
-// repoState is HEAD, branch and the raw index of a checkout.
-func repoState(t *testing.T, dir string) string {
-	t.Helper()
-	idx := git(t, dir, "rev-parse", "--path-format=absolute", "--git-path", "index")
-	b, err := os.ReadFile(idx)
-	if err != nil {
-		t.Fatal(err)
+func (e *env) commentIDs(n int) []int64 {
+	var out []int64
+	for _, c := range e.gh.IssueComments[n] {
+		out = append(out, c.ID)
 	}
-	return git(t, dir, "rev-parse", "HEAD") + " " + git(t, dir, "branch", "--show-current") + " " + string(b)
+	return out
+}
+
+// attachRels is each attachment of call c as a path relative to the body
+// file's directory, with its alt text: "before/01-a.png#Home | page".
+func attachRels(t *testing.T, c gh.FakeAttachCall) []string {
+	t.Helper()
+	var out []string
+	for _, f := range c.Files {
+		rel, err := filepath.Rel(filepath.Dir(c.BodyFile), f.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, filepath.ToSlash(rel)+"#"+f.Alt)
+	}
+	return out
 }
 
 func contains(list []string, s string) bool {
@@ -66,228 +67,202 @@ func contains(list []string, s string) bool {
 	return false
 }
 
-func TestEvidencePublishFirstIsOrphan(t *testing.T) {
+func setPublishLimit(t *testing.T, k plan.EvidenceKind, n int64) {
+	old := publishLimits[k]
+	publishLimits[k] = n
+	t.Cleanup(func() { publishLimits[k] = old })
+}
+
+func TestEvidencePublishFirst(t *testing.T) {
 	e := readyEv(t)
 	in := e.initiative()
-	wt := in.Worktree("01")
-	mainBefore, wtBefore := repoState(t, e.repo), repoState(t, wt)
 
 	out := e.run("evidence", "publish", "01")
-	tip := e.remoteTip()
-	if !strings.Contains(out, "01 evidence published to prstk-evidence@"+tip[:7]) || !strings.Contains(out, "comment 5001 created on #101") {
+	if out != "01 evidence published · comment 5001 on #101 (4 files)" {
 		t.Fatalf("out: %s", out)
 	}
-	// Orphan: no parent, no history shared with the base branch.
-	if parents := strings.Fields(e.remoteGit("rev-list", "--parents", "-n", "1", tip)); len(parents) != 1 {
-		t.Fatalf("first evidence commit has parents: %v", parents)
+	if len(e.gh.AttachCalls) != 1 {
+		t.Fatalf("attach calls: %+v", e.gh.AttachCalls)
 	}
-	if err := exec.Command("git", "-C", e.remote, "merge-base", tip, "develop").Run(); err == nil {
-		t.Fatal("evidence branch shares history with develop")
+	c := e.gh.AttachCalls[0]
+	if c.N != 101 || c.Repo != in.Meta.Repo || filepath.Base(c.BodyFile) != "comment.md" {
+		t.Fatalf("call: %+v", c)
 	}
-	pre := in.Name + "/01/"
-	files := e.remoteFiles(tip)
-	for _, f := range []string{"before/a.png", "before/b.png", "after/a2.png", "after/b2.png"} {
-		if !contains(files, pre+f) {
-			t.Fatalf("missing %s in %v", pre+f, files)
+	want := []string{"before/01-a.png#Home | page", "after/01-a2.png#Home | page", "before/02-b.png#b.png", "after/02-b2.png#b2.png"}
+	if got := attachRels(t, c); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("attachments:\n%v\nwant\n%v", got, want)
+	}
+	// Every attachment is referenced by the body, so gh appends nothing.
+	for _, f := range c.Files {
+		rel, _ := filepath.Rel(filepath.Dir(c.BodyFile), f.Path)
+		if !strings.Contains(c.Body, "](./"+filepath.ToSlash(rel)+")") {
+			t.Fatalf("body doesn't reference %s:\n%s", rel, c.Body)
 		}
 	}
-	if len(files) != 4 {
-		t.Fatalf("files: %v", files)
+	// The staging dir is gone.
+	if _, err := os.Stat(filepath.Dir(c.BodyFile)); !os.IsNotExist(err) {
+		t.Fatalf("temp dir left behind: %v", err)
 	}
-	if got := e.remoteGit("show", tip+":"+pre+"after/a2.png"); got != "bytes of a2.png" {
-		t.Fatalf("content: %q", got)
+	// Nothing deleted, one comment, no other comment calls.
+	for _, call := range e.gh.Calls {
+		if strings.HasPrefix(call, "comment-delete") || strings.HasPrefix(call, "comment-create") || strings.HasPrefix(call, "comment-edit") {
+			t.Fatalf("unexpected call %q in %v", call, e.gh.Calls)
+		}
 	}
-	// Nothing about the checkouts changed.
-	if repoState(t, e.repo) != mainBefore || repoState(t, wt) != wtBefore {
-		t.Fatal("publish changed HEAD, branch or index of a checkout")
-	}
-	if st := git(t, e.repo, "status", "--porcelain"); st != "" {
-		t.Fatalf("main checkout dirty: %s", st)
-	}
-
 	cs := e.evComments(101)
-	if len(cs) != 1 {
+	if len(cs) != 1 || cs[0] != c.Body {
 		t.Fatalf("comments: %v", cs)
 	}
-	body := cs[0]
 	head := e.head()
-	url := "https://github.com/" + in.Meta.Repo + "/blob/" + tip + "/" + pre
 	for _, want := range []string{
-		EvidenceCommentMarker + "\n### Audit evidence\n",
-		"**Level:** screenshots · **After captures at:** `" + head[:7] + "`",
-		"| Step | Before | After |",
-		"| 1 | ![Home \\| page](" + url + "before/a.png?raw=true)<br><sub>Home \\| page · `",
-		"`</sub> | ![Home \\| page](" + url + "after/a2.png?raw=true)<br><sub>Home \\| page · `" + head[:7] + "`</sub> |",
-		"| 2 | ![b.png](" + url + "before/b.png?raw=true)",
+		EvidenceCommentMarker + "\n### Audit evidence\n\n**Level:** screenshots · **After captures at:** `" + head[:7] + "`\n\n| Step | Before | After |",
+		"| 1 | ![Home \\| page](./before/01-a.png)<br><sub>Home \\| page · `",
+		"`</sub> | ![Home \\| page](./after/01-a2.png)<br><sub>Home \\| page · `" + head[:7] + "`</sub> |",
+		"| 2 | ![b.png](./before/02-b.png)",
+		"<sub>Published by `prstk evidence publish`. A later publish replaces this comment.</sub>",
 		plan.DirectorMarker,
 	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("comment missing %q:\n%s", want, body)
+		if !strings.Contains(cs[0], want) {
+			t.Fatalf("comment missing %q:\n%s", want, cs[0])
 		}
 	}
-	if strings.Contains(body, "stale") {
-		t.Fatalf("nothing is stale:\n%s", body)
+	for _, bad := range []string{"stale", "Files:", "prstk-evidence", "branch", "#### Step"} {
+		if strings.Contains(cs[0], bad) {
+			t.Fatalf("comment has %q:\n%s", bad, cs[0])
+		}
 	}
-	if lg := e.logText(); !strings.Contains(lg, "· evidence · prstk\nevidence publish 01 → prstk-evidence@"+tip[:7]+" (comment #5001 created)") {
+	if lg := e.logText(); !strings.Contains(lg, "· evidence · prstk\nevidence publish 01 → comment #5001 (4 files)\n") {
 		t.Fatalf("LOG:\n%s", lg)
 	}
 	// feedback --from-gh skips it (it carries the director marker).
-	if fresh := newFeedback([]gh.FeedbackItem{{Kind: "comment", ID: 5001, Body: body}}, "", ""); len(fresh) != 0 {
+	if fresh := newFeedback([]gh.FeedbackItem{{Kind: "comment", ID: 5001, Body: cs[0]}}, "", ""); len(fresh) != 0 {
 		t.Fatalf("feedback would import the evidence comment: %v", fresh)
 	}
 }
 
-func TestEvidencePublishIdempotentAndRepublish(t *testing.T) {
+func TestEvidencePublishReplacesOldComments(t *testing.T) {
 	e := readyEv(t)
-	pre := e.initiative().Name + "/01/"
-	e.run("evidence", "publish", "01")
-	first := e.remoteTip()
+	e.run("evidence", "publish", "01") // 5001
+	// A human comment, and a legacy branch-mode evidence comment.
+	legacy := EvidenceCommentMarker + "\n### Audit evidence\n\n**Level:** screenshots · **Files:** [`prstk-evidence@abc1234`](https://github.com/o/r/tree/abc)\n"
+	e.gh.IssueComments[101] = append([]gh.FakeComment{{ID: 1, Body: "hello"}, {ID: 2, Body: "  " + legacy}, {ID: 3, Body: "quoting " + EvidenceCommentMarker}}, e.gh.IssueComments[101]...)
 
-	// No changes: no new commit, the same comment is edited.
-	out := e.run("evidence", "publish", "01")
-	if e.remoteTip() != first || !strings.Contains(out, "(unchanged)") || !strings.Contains(out, "comment 5001 updated") {
-		t.Fatalf("republish: %s (tip %s, was %s)", out, e.remoteTip(), first)
-	}
-	if n := e.remoteGit("rev-list", "--count", evBranch); n != "1" {
-		t.Fatalf("commits: %s", n)
-	}
-	if len(e.evComments(101)) != 1 || !contains(e.gh.Calls, "comment-edit #101 5001") {
-		t.Fatalf("comments %v calls %v", e.evComments(101), e.gh.Calls)
-	}
-	if lg := e.logText(); !strings.Contains(lg, "evidence publish 01 → prstk-evidence@"+first[:7]+" (comment #5001 updated)") {
-		t.Fatalf("LOG:\n%s", lg)
-	}
-
-	// A re-capture: a new commit on top; the old commit's files stay reachable.
 	e.run("evidence", "add", "01", "--phase", "after", "--file", e.shot("a3.png"), "--step", "1")
-	e.run("evidence", "publish", "01")
-	second := e.remoteTip()
-	if second == first || e.remoteGit("rev-parse", second+"^") != first {
-		t.Fatalf("second publish should sit on the first: %s", e.remoteGit("log", "--oneline", evBranch))
-	}
-	files := e.remoteFiles(second)
-	if contains(files, pre+"after/a2.png") || !contains(files, pre+"after/a3.png") {
-		t.Fatalf("tip files: %v", files)
-	}
-	e.remoteGit("cat-file", "-e", first+":"+pre+"after/a2.png")
-	cs := e.evComments(101)
-	if len(cs) != 1 || !strings.Contains(cs[0], "/blob/"+second+"/"+pre+"after/a3.png") || strings.Contains(cs[0], "/blob/"+first+"/") {
-		t.Fatalf("comment not repointed:\n%v", cs)
-	}
-
-	// Other comments on the PR are left alone, and the marker one is found among them.
-	e.gh.IssueComments[101] = append([]gh.FakeComment{{ID: 1, Body: "hello"}}, e.gh.IssueComments[101]...)
-	e.run("evidence", "publish", "01")
-	if cs := e.evComments(101); len(cs) != 2 || cs[0] != "hello" {
-		t.Fatalf("comments: %v", cs)
-	}
-}
-
-func TestEvidencePublishKeepsOtherPRs(t *testing.T) {
-	e := readyEv(t)
-	e.run("add", "02", "other", "--title", "Other", "--evidence", "screenshots")
-	e.run("assign", "02", "--worker", "w2")
-	e.run("evidence", "add", "02", "--phase", "before", "--file", e.shot("x.png"))
-	e.work("02", "other.go", "package other\n")
-	e.run("open", "02")
-
-	e.run("evidence", "publish", "01")
-	first := e.remoteTip()
-	out := e.run("evidence", "publish", "02")
-	if !strings.Contains(out, "on #102") {
+	out := e.run("evidence", "publish", "01")
+	if out != "01 evidence published · comment 5002 on #101 (4 files, replaced 2 old)" {
 		t.Fatalf("out: %s", out)
 	}
-	tip := e.remoteTip()
-	if e.remoteGit("rev-parse", tip+"^") != first {
-		t.Fatal("02's commit should sit on 01's")
+	if ids := e.commentIDs(101); fmt.Sprint(ids) != "[1 3 5002]" {
+		t.Fatalf("comments: %v", ids)
 	}
-	name := e.initiative().Name
-	files := e.remoteFiles(tip)
-	if len(files) != 5 || !contains(files, name+"/01/after/b2.png") || !contains(files, name+"/02/before/x.png") {
-		t.Fatalf("files: %v", files)
+	if body := e.evComments(101)[2]; !strings.Contains(body, "](./after/01-a3.png)") || strings.Contains(body, "a2.png") {
+		t.Fatalf("new comment:\n%s", body)
 	}
-	if body := e.evComments(102)[0]; !strings.Contains(body, "No after captures yet.") {
-		t.Fatalf("02 comment:\n%s", body)
+	if lg := e.logText(); !strings.Contains(lg, "evidence publish 01 → comment #5002 (4 files; deleted #2, #5001)") {
+		t.Fatalf("LOG:\n%s", lg)
 	}
-	// Republishing 01 doesn't drop 02.
-	e.run("evidence", "add", "01", "--phase", "after", "--file", e.shot("b3.png"), "--step", "2")
-	e.run("evidence", "publish", "01")
-	if files := e.remoteFiles(evBranch); !contains(files, name+"/02/before/x.png") || !contains(files, name+"/01/after/b3.png") {
-		t.Fatalf("files: %v", files)
-	}
-}
-
-// pushOther pushes a commit with file to the evidence branch from another
-// clone, as a concurrent publisher would.
-func (e *env) pushOther(file string) string {
-	t := e.t
-	t.Helper()
-	dir := filepath.Join(t.TempDir(), "other")
-	git(t, filepath.Dir(dir), "clone", "-q", e.remote, dir)
-	if git(t, dir, "ls-remote", "origin", "refs/heads/"+evBranch) != "" {
-		git(t, dir, "fetch", "-q", "origin", evBranch)
-		git(t, dir, "checkout", "-q", "-b", evBranch, "FETCH_HEAD")
-	} else {
-		git(t, dir, "checkout", "-q", "--orphan", evBranch)
-		git(t, dir, "rm", "-rqf", ".")
-	}
-	os.MkdirAll(filepath.Dir(filepath.Join(dir, file)), 0o755)
-	os.WriteFile(filepath.Join(dir, file), []byte("other"), 0o644)
-	git(t, dir, "add", file)
-	git(t, dir, "commit", "-qm", "other publish")
-	git(t, dir, "push", "-q", "origin", evBranch)
-	return git(t, dir, "rev-parse", "HEAD")
-}
-
-func TestEvidencePublishRetriesRejectedPushOnce(t *testing.T) {
-	e := readyEv(t)
-	e.run("evidence", "publish", "01") // the branch exists
-	e.run("evidence", "add", "01", "--phase", "after", "--file", e.shot("a3.png"), "--step", "1")
-
-	var other string
-	beforeEvidencePush = func(attempt int) {
-		if attempt == 0 {
-			other = e.pushOther("other-init/09/before/z.png")
+	// The delete runs after the new comment is up.
+	var iNew, iDel = -1, -1
+	for i, c := range e.gh.Calls {
+		switch {
+		case strings.HasPrefix(c, "comment-attach #101 → 5002"):
+			iNew = i
+		case c == "comment-delete #101 5001":
+			iDel = i
 		}
 	}
-	defer func() { beforeEvidencePush = func(int) {} }()
-	e.run("evidence", "publish", "01")
-	tip := e.remoteTip()
-	if e.remoteGit("rev-parse", tip+"^") != other {
-		t.Fatalf("not rebuilt on the other publish: %s", e.remoteGit("log", "--oneline", evBranch))
+	if iNew < 0 || iDel < iNew {
+		t.Fatalf("calls: %v", e.gh.Calls)
 	}
-	files := e.remoteFiles(tip)
-	if !contains(files, "other-init/09/before/z.png") || !contains(files, e.initiative().Name+"/01/after/a3.png") {
-		t.Fatalf("files: %v", files)
-	}
+}
 
-	// Rejected twice: fail clearly, and never force.
-	e.run("evidence", "add", "01", "--phase", "after", "--file", e.shot("a4.png"), "--step", "1")
-	beforeEvidencePush = func(int) {
-		other = e.pushOther("other-init/09/before/z" + time.Now().Format("150405.000000000") + ".png")
-	}
+func TestEvidencePublishPartialFailureKeepsOld(t *testing.T) {
+	e := readyEv(t)
+	e.run("evidence", "publish", "01") // 5001
+
+	e.gh.FailPartialAttach = true
 	_, se, code := e.try("evidence", "publish", "01")
-	if code != 1 || !strings.Contains(se, "rejected again after rebuilding") {
-		t.Fatalf("double rejection: %d %s", code, se)
+	if code != 1 || !strings.Contains(se, "partial upload failure") {
+		t.Fatalf("partial: %d %s", code, se)
 	}
-	if e.remoteTip() != other {
-		t.Fatal("the other publisher's commit was overwritten")
+	if ids := e.commentIDs(101); fmt.Sprint(ids) != "[5001]" {
+		t.Fatalf("comments after partial failure: %v", ids)
+	}
+	if !contains(e.gh.Calls, "comment-delete #101 5002") {
+		t.Fatalf("calls: %v", e.gh.Calls)
+	}
+
+	// The partial comment can't be deleted either: say which one.
+	e.gh.FailPartialAttach = true
+	e.gh.FailOn["DeleteComment"] = true
+	_, se, code = e.try("evidence", "publish", "01")
+	if code != 1 || !strings.Contains(se, "partial evidence comment 5003 could not be deleted") {
+		t.Fatalf("partial + delete: %d %s", code, se)
+	}
+	if ids := e.commentIDs(101); fmt.Sprint(ids) != "[5001 5003]" {
+		t.Fatalf("comments: %v", ids)
+	}
+
+	// Nothing posted at all: the old comments stay, no delete is attempted.
+	e.gh.FailOn["CreateCommentWithAttachments"] = true
+	calls := len(e.gh.Calls)
+	if _, se, code := e.try("evidence", "publish", "01"); code != 1 || !strings.Contains(se, "fake CreateCommentWithAttachments failure") {
+		t.Fatalf("create: %d %s", code, se)
+	}
+	for _, c := range e.gh.Calls[calls:] {
+		if strings.HasPrefix(c, "comment-delete") {
+			t.Fatalf("deleted after a failed create: %v", e.gh.Calls[calls:])
+		}
+	}
+	// The next good publish cleans up both leftovers.
+	out := e.run("evidence", "publish", "01")
+	if !strings.Contains(out, "replaced 2 old") || len(e.commentIDs(101)) != 1 {
+		t.Fatalf("cleanup: %s %v", out, e.commentIDs(101))
 	}
 }
 
-func TestEvidencePublishFirstPushRace(t *testing.T) {
-	// Someone creates the branch between our ls-remote and push.
+func TestEvidencePublishOldDeleteFailureWarns(t *testing.T) {
 	e := readyEv(t)
-	var other string
-	beforeEvidencePush = func(attempt int) {
-		if attempt == 0 {
-			other = e.pushOther("x/1/before/y.png")
-		}
+	e.run("evidence", "publish", "01") // 5001
+	e.gh.FailOn["DeleteComment"] = true
+	out := e.run("evidence", "publish", "01")
+	if !strings.HasPrefix(out, "01 evidence published · comment 5002 on #101 (4 files) · ⚠ couldn't delete old evidence comment 5001 (the next publish retries): fake DeleteComment failure") {
+		t.Fatalf("out: %s", out)
 	}
-	defer func() { beforeEvidencePush = func(int) {} }()
-	e.run("evidence", "publish", "01")
-	if e.remoteGit("rev-parse", evBranch+"^") != other {
-		t.Fatal("first publish not rebuilt on the racing branch")
+	if ids := e.commentIDs(101); fmt.Sprint(ids) != "[5001 5002]" {
+		t.Fatalf("comments: %v", ids)
+	}
+	if lg := e.logText(); !strings.Contains(lg, "evidence publish 01 → comment #5002 (4 files)\n") {
+		t.Fatalf("LOG:\n%s", lg)
+	}
+	// Listing comments fails: still a warning.
+	e.gh.FailOn["Comments"] = true
+	if out := e.run("evidence", "publish", "01"); !strings.Contains(out, "comment 5003 on #101 (4 files) · ⚠ couldn't list comments") {
+		t.Fatalf("out: %s", out)
+	}
+	// The next publish retries all of them.
+	if out := e.run("evidence", "publish", "01"); !strings.Contains(out, "replaced 3 old") || len(e.commentIDs(101)) != 1 {
+		t.Fatalf("retry: %s %v", out, e.commentIDs(101))
+	}
+}
+
+func TestEvidencePublishNeedsAttach(t *testing.T) {
+	e := readyEv(t)
+	e.gh.NoAttach = true
+	_, se, code := e.try("evidence", "publish", "01")
+	if code != 1 || !strings.Contains(se, "gh has no --attach; upgrade to gh 2.107.0 or later (prstk doctor checks it)") {
+		t.Fatalf("no attach: %d %s", code, se)
+	}
+	if _, se, code := e.try("ready", "01"); code != 1 || !strings.Contains(se, "gh has no --attach") || e.status("01") != plan.DirectorReview {
+		t.Fatalf("ready: %d %s", code, se)
+	}
+	e.gh.NoAttach = false
+	e.gh.AttachProbeErr = fmt.Errorf("gh: not found")
+	if _, se, code := e.try("evidence", "publish", "01"); code != 1 || !strings.Contains(se, "gh: not found") {
+		t.Fatalf("probe error: %d %s", code, se)
+	}
+	if len(e.gh.AttachCalls) != 0 || len(e.evComments(101)) != 0 {
+		t.Fatal("posted without --attach")
 	}
 }
 
@@ -305,16 +280,15 @@ func TestEvidencePublishRefusals(t *testing.T) {
 	if _, se, code := e.try("evidence", "publish", "01"); code != 1 || !strings.Contains(se, "no audit evidence level") {
 		t.Fatalf("no level: %d %s", code, se)
 	}
-	// Files over the size limit.
+	// An image over the image limit.
 	e = readyEv(t)
-	maxPublishBytes = 10
-	defer func() { maxPublishBytes = 50 << 20 }()
+	setPublishLimit(t, plan.KindImage, 10)
 	_, se, code := e.try("evidence", "publish", "01")
-	if code != 1 || !strings.Contains(se, "a.png is 14 bytes, over the 10-byte publish limit") {
+	if code != 1 || !strings.Contains(se, "a.png is 14 bytes, over the 10-byte publish limit for images; re-capture it smaller (prstk evidence add 01 --phase before --step 1 --file <smaller file>)") {
 		t.Fatalf("size: %d %s", code, se)
 	}
-	if git(t, e.repo, "ls-remote", "origin", evBranch) != "" || len(e.evComments(101)) != 0 {
-		t.Fatal("refused publish pushed or commented")
+	if len(e.gh.AttachCalls) != 0 || len(e.evComments(101)) != 0 {
+		t.Fatal("refused publish commented")
 	}
 	// ready fails too (re-runnable) and leaves the PR in director-review.
 	if _, se, code := e.try("ready", "01"); code != 1 || !strings.Contains(se, "publishing audit evidence failed") || !strings.Contains(se, "--no-publish") {
@@ -325,28 +299,128 @@ func TestEvidencePublishRefusals(t *testing.T) {
 	}
 }
 
+// videoEv is PR 01 at the video level, opened as #101, with a video before
+// and after for step 1 and an image after for step 2.
+func videoEv(t *testing.T) *env {
+	t.Helper()
+	e := evPR(t, "video")
+	e.evAdd("before", "flow.webm", "--caption", "Sign in")
+	e.work("01", "main.go", "package main\n")
+	e.run("open", "01")
+	e.approve()
+	e.run("evidence", "add", "01", "--phase", "after", "--file", e.shot("flow2.mp4"), "--caption", "Sign in")
+	e.run("evidence", "add", "01", "--phase", "after", "--file", e.shot("done.png"), "--step", "2")
+	return e
+}
+
+func TestEvidencePublishVideo(t *testing.T) {
+	e := videoEv(t)
+	// The image limit doesn't apply to video.
+	setPublishLimit(t, plan.KindImage, 10)
+	setPublishLimit(t, plan.KindVideo, 100)
+	if _, se, code := e.try("evidence", "publish", "01"); code != 1 || !strings.Contains(se, "done.png is 17 bytes, over the 10-byte publish limit for images") {
+		t.Fatalf("image limit: %d %s", code, se)
+	}
+	setPublishLimit(t, plan.KindImage, 100)
+	setPublishLimit(t, plan.KindVideo, 10)
+	if _, se, code := e.try("evidence", "publish", "01"); code != 1 || !strings.Contains(se, "flow.webm is 18 bytes, over the 10-byte publish limit for videos; re-capture it smaller (prstk evidence add 01 --phase before --step 1 --file <smaller file>)") {
+		t.Fatalf("video limit: %d %s", code, se)
+	}
+	setPublishLimit(t, plan.KindVideo, 100)
+
+	e.run("evidence", "publish", "01")
+	c := e.gh.AttachCalls[0]
+	// gh refuses alt text on a video.
+	want := []string{"before/01-flow.webm#", "after/01-flow2.mp4#", "after/02-done.png#done.png"}
+	if got := attachRels(t, c); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("attachments: %v", got)
+	}
+	head := e.head()
+	m, err := plan.LoadEvidence(e.initiative().PR("01"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeSHA := shortSHA(m.Items[0].Commit)
+	for _, want := range []string{
+		"| 1 | ▶ video below<br><sub>Sign in · `" + e.gh.AttachCalls[0].Body[0:0] + beforeSHA + "`</sub> | ▶ video below<br><sub>Sign in · `" + head[:7] + "`</sub> |\n" +
+			"| 2 | — | ![done.png](./after/02-done.png)<br><sub>`" + head[:7] + "`</sub> |\n" +
+			"\n#### Step 1 · before\n\n![](./before/01-flow.webm)\n" +
+			"\n#### Step 1 · after\n\n![](./after/01-flow2.mp4)\n" +
+			"\n<sub>Published by",
+	} {
+		if !strings.Contains(c.Body, want) {
+			t.Fatalf("missing %q:\n%s", want, c.Body)
+		}
+	}
+}
+
+func TestEvidencePublishTooManyFiles(t *testing.T) {
+	e := evPR(t, "screenshots")
+	for i := 1; i <= gh.MaxAttachments+1; i++ {
+		if _, se, code := e.evAdd("before", fmt.Sprintf("s%d.png", i)); code != 0 {
+			t.Fatal(se)
+		}
+	}
+	e.work("01", "main.go", "package main\n")
+	e.run("open", "01")
+	_, se, code := e.try("evidence", "publish", "01")
+	if code != 1 || !strings.Contains(se, "01 has 51 captures to publish; a comment takes at most 50 attachments") {
+		t.Fatalf("too many: %d %s", code, se)
+	}
+	if len(e.gh.AttachCalls) != 0 {
+		t.Fatal("published anyway")
+	}
+}
+
+func TestEvidencePublishLegacyBranchKeyWarns(t *testing.T) {
+	e := readyEv(t)
+	os.WriteFile(filepath.Join(e.initiative().RepoDir(), "config.yaml"), []byte("evidence_branch: audit/captures\n"), 0o644)
+	out := e.run("evidence", "publish", "01")
+	lines := strings.Split(out, "\n")
+	if len(lines) != 2 || lines[0] != "⚠ evidence_branch in config.yaml is ignored: evidence is now uploaded as PR attachments" || !strings.HasPrefix(lines[1], "01 evidence published") {
+		t.Fatalf("out:\n%s", out)
+	}
+	if strings.Contains(e.evComments(101)[0], "audit/captures") {
+		t.Fatal("comment mentions the old branch")
+	}
+	// Without the key: no warning.
+	os.WriteFile(filepath.Join(e.initiative().RepoDir(), "config.yaml"), []byte("evidence_publish: true\n"), 0o644)
+	if out := e.run("evidence", "publish", "01"); strings.Contains(out, "evidence_branch") {
+		t.Fatalf("out: %s", out)
+	}
+}
+
 func TestReadyPublishes(t *testing.T) {
 	e := readyEv(t)
 	out := e.run("ready", "01")
-	tip := e.remoteTip()
-	if !strings.Contains(out, "evidence published (prstk-evidence@"+tip[:7]+")") || e.status("01") != plan.AwaitingYou {
+	if !strings.Contains(out, " · released w1 · evidence published (comment 5001)") || e.status("01") != plan.AwaitingYou {
 		t.Fatalf("ready: %s", out)
 	}
-	if len(e.evComments(101)) != 1 || !strings.Contains(e.logText(), "evidence publish 01 → prstk-evidence@"+tip[:7]+" (comment #5001 created)") {
+	if len(e.evComments(101)) != 1 || !strings.Contains(e.logText(), "evidence publish 01 → comment #5001 (4 files)") {
 		t.Fatalf("comments %v\nLOG:\n%s", e.evComments(101), e.logText())
 	}
 	// Publish runs before gh pr ready.
 	var iPub, iReady = -1, -1
 	for i, c := range e.gh.Calls {
-		switch c {
-		case "comment-create #101 → 5001":
+		switch {
+		case strings.HasPrefix(c, "comment-attach #101 → 5001"):
 			iPub = i
-		case "ready #101":
+		case c == "ready #101":
 			iReady = i
 		}
 	}
 	if iPub < 0 || iReady < iPub {
 		t.Fatalf("calls: %v", e.gh.Calls)
+	}
+}
+
+func TestReadyPublishDeleteWarning(t *testing.T) {
+	e := readyEv(t)
+	e.run("evidence", "publish", "01")
+	e.gh.FailOn["DeleteComment"] = true
+	out := e.run("ready", "01")
+	if !strings.Contains(out, " · evidence published (comment 5002) · ⚠ couldn't delete old evidence comment 5001") || e.status("01") != plan.AwaitingYou {
+		t.Fatalf("ready: %s", out)
 	}
 }
 
@@ -356,7 +430,7 @@ func TestReadyNoPublish(t *testing.T) {
 	if !strings.Contains(out, "evidence not published (--no-publish)") || e.status("01") != plan.AwaitingYou {
 		t.Fatalf("ready: %s", out)
 	}
-	if git(t, e.repo, "ls-remote", "origin", evBranch) != "" || len(e.evComments(101)) != 0 {
+	if len(e.gh.AttachCalls) != 0 || len(e.evComments(101)) != 0 {
 		t.Fatal("--no-publish published")
 	}
 	if !strings.Contains(e.logText(), "· evidence · prstk\n01 publish skipped at ready (--no-publish)") {
@@ -375,22 +449,8 @@ func TestEvidencePublishDisabled(t *testing.T) {
 	if strings.Contains(out, "evidence") || e.status("01") != plan.AwaitingYou {
 		t.Fatalf("ready: %s", out)
 	}
-	if git(t, e.repo, "ls-remote", "origin", evBranch) != "" || len(e.evComments(101)) != 0 || strings.Contains(e.logText(), "publish") {
+	if len(e.gh.AttachCalls) != 0 || len(e.evComments(101)) != 0 || strings.Contains(e.logText(), "publish") {
 		t.Fatal("disabled publish still published")
-	}
-}
-
-func TestEvidencePublishCustomBranch(t *testing.T) {
-	e := readyEv(t)
-	os.WriteFile(filepath.Join(e.initiative().RepoDir(), "config.yaml"), []byte("evidence_branch: audit/captures\n"), 0o644)
-	e.run("evidence", "publish", "01")
-	tip := e.remoteGit("rev-parse", "audit/captures")
-	if !strings.Contains(e.evComments(101)[0], "[`audit/captures@"+tip[:7]+"`]") {
-		t.Fatalf("comment:\n%s", e.evComments(101)[0])
-	}
-	os.WriteFile(filepath.Join(e.initiative().RepoDir(), "config.yaml"), []byte("evidence_branch: \"bad..name\"\n"), 0o644)
-	if _, se, code := e.try("evidence", "publish", "01"); code != 1 || !strings.Contains(se, "not a valid branch name") {
-		t.Fatalf("bad branch: %d %s", code, se)
 	}
 }
 
@@ -402,7 +462,7 @@ func TestReadySkipEvidencePublishesBefores(t *testing.T) {
 	e.approve()
 	e.run("ready", "01", "--skip-evidence", "copy-only change")
 	cs := e.evComments(101)
-	if len(cs) != 1 || !strings.Contains(cs[0], "No after captures (skipped: copy-only change).") || !strings.Contains(cs[0], "| 1 | ![a.png](") || !strings.Contains(cs[0], " | — |") {
+	if len(cs) != 1 || !strings.Contains(cs[0], "No after captures (skipped: copy-only change).") || !strings.Contains(cs[0], "| 1 | ![a.png](./before/01-a.png)") || !strings.Contains(cs[0], " | — |") {
 		t.Fatalf("comment: %v", cs)
 	}
 	if strings.Contains(cs[0], "After captures at") {
@@ -420,23 +480,84 @@ func TestReadySkipEvidencePublishesBefores(t *testing.T) {
 	}
 }
 
-func TestEvidenceCommentStaleAndVideo(t *testing.T) {
+func TestAttachRel(t *testing.T) {
+	for _, c := range []struct {
+		it   plan.EvidenceItem
+		want string
+	}{
+		{plan.EvidenceItem{Phase: plan.PhaseBefore, Step: 1, File: "login.png"}, "before/01-login.png"},
+		{plan.EvidenceItem{Phase: plan.PhaseAfter, Step: 12, File: "a b#c(1).PNG"}, "after/12-a-b-c-1-.PNG"},
+		{plan.EvidenceItem{Phase: plan.PhaseAfter, Step: 100, File: "x.mp4"}, "after/100-x.mp4"},
+	} {
+		if got := attachRel(c.it); got != c.want {
+			t.Errorf("attachRel(%q) = %q, want %q", c.it.File, got, c.want)
+		}
+	}
+}
+
+// Golden bodies: one screenshots PR, one video PR.
+
+func TestEvidenceCommentGoldenScreenshots(t *testing.T) {
 	at := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
-	before := plan.EvidenceItem{Phase: plan.PhaseBefore, Step: 1, File: "flow.webm", Kind: plan.KindVideo, Caption: "Flow", Commit: "1111111aaaa"}
-	after := plan.EvidenceItem{Phase: plan.PhaseAfter, Step: 1, File: "flow.mp4", Kind: plan.KindVideo, Caption: "Flow", Commit: "2222222bbbb", CapturedAt: at}
-	gif := plan.EvidenceItem{Phase: plan.PhaseAfter, Step: 2, File: "spin.gif", Kind: plan.KindImage, Commit: "3333333cccc", CapturedAt: at.Add(time.Minute)}
-	body := evidenceComment(evidenceCommentOpts{
-		Repo: "o/r", Level: "video", Branch: "prstk-evidence", SHA: "abcdef0123456", Prefix: "init/01",
-		Pairs: []plan.EvidencePair{{Step: 1, Before: &before, After: &after}, {Step: 2, After: &gif}},
+	b1 := plan.EvidenceItem{Phase: plan.PhaseBefore, Step: 1, File: "login.png", Kind: plan.KindImage, Caption: "Login | error", Commit: "1111111aaaa"}
+	a1 := plan.EvidenceItem{Phase: plan.PhaseAfter, Step: 1, File: "login.png", Kind: plan.KindImage, Caption: "Login | error", Commit: "2222222bbbb", CapturedAt: at}
+	a2 := plan.EvidenceItem{Phase: plan.PhaseAfter, Step: 2, File: "spin.gif", Kind: plan.KindImage, Commit: "3333333cccc", CapturedAt: at.Add(time.Minute)}
+	got := evidenceComment(evidenceCommentOpts{
+		Level: "screenshots",
+		Pairs: []plan.EvidencePair{{Step: 1, Before: &b1, After: &a1}, {Step: 2, After: &a2}},
 		Head:  "3333333cccc",
 	})
-	for _, want := range []string{
-		"**Level:** video · **After captures at:** `3333333` · **Files:** [`prstk-evidence@abcdef0`](https://github.com/o/r/tree/abcdef0123456/init/01)",
-		"| 1 | [▶ Flow (video)](https://github.com/o/r/blob/abcdef0123456/init/01/before/flow.webm?raw=true)<br><sub>Flow · `1111111`</sub> | [▶ Flow (video)](https://github.com/o/r/blob/abcdef0123456/init/01/after/flow.mp4?raw=true)<br><sub>Flow · `2222222` (stale)</sub> |",
-		"| 2 | — | ![spin.gif](https://github.com/o/r/blob/abcdef0123456/init/01/after/spin.gif?raw=true)<br><sub>`3333333`</sub> |",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("missing %q:\n%s", want, body)
-		}
+	want := `<!-- prstk:evidence -->
+### Audit evidence
+
+**Level:** screenshots · **After captures at:** ` + "`3333333`" + `
+
+| Step | Before | After |
+| --- | --- | --- |
+| 1 | ![Login \| error](./before/01-login.png)<br><sub>Login \| error · ` + "`1111111`" + `</sub> | ![Login \| error](./after/01-login.png)<br><sub>Login \| error · ` + "`2222222`" + ` (stale)</sub> |
+| 2 | — | ![spin.gif](./after/02-spin.gif)<br><sub>` + "`3333333`" + `</sub> |
+
+<sub>Published by ` + "`prstk evidence publish`" + `. A later publish replaces this comment.</sub>
+
+` + plan.DirectorMarker + "\n"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestEvidenceCommentGoldenVideo(t *testing.T) {
+	at := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	b1 := plan.EvidenceItem{Phase: plan.PhaseBefore, Step: 1, File: "flow.webm", Kind: plan.KindVideo, Caption: "Flow", Commit: "1111111aaaa"}
+	b2 := plan.EvidenceItem{Phase: plan.PhaseBefore, Step: 2, File: "menu.png", Kind: plan.KindImage, Commit: "1111111aaaa"}
+	a2 := plan.EvidenceItem{Phase: plan.PhaseAfter, Step: 2, File: "menu.mp4", Kind: plan.KindVideo, Caption: "Menu", Commit: "2222222bbbb", CapturedAt: at}
+	got := evidenceComment(evidenceCommentOpts{
+		Level:      "video",
+		Pairs:      []plan.EvidencePair{{Step: 1, Before: &b1}, {Step: 2, Before: &b2, After: &a2}},
+		Head:       "2222222bbbb",
+		SkipReason: "ignored when there are afters",
+	})
+	want := `<!-- prstk:evidence -->
+### Audit evidence
+
+**Level:** video · **After captures at:** ` + "`2222222`" + `
+
+| Step | Before | After |
+| --- | --- | --- |
+| 1 | ▶ video below<br><sub>Flow · ` + "`1111111`" + `</sub> | — |
+| 2 | ![menu.png](./before/02-menu.png)<br><sub>` + "`1111111`" + `</sub> | ▶ video below<br><sub>Menu · ` + "`2222222`" + `</sub> |
+
+#### Step 1 · before
+
+![](./before/01-flow.webm)
+
+#### Step 2 · after
+
+![](./after/02-menu.mp4)
+
+<sub>Published by ` + "`prstk evidence publish`" + `. A later publish replaces this comment.</sub>
+
+` + plan.DirectorMarker + "\n"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
