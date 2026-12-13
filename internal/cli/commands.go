@@ -108,7 +108,7 @@ func (a *App) rootCmd() *cobra.Command {
 		return cmdReady(a, args[0], skip, noPublish)
 	})
 	readyCmd.Flags().StringVar(&skipReady, "skip-evidence", "", "bypass the audit-evidence gate, with a `reason` (logged)")
-	readyCmd.Flags().BoolVar(&noPublish, "no-publish", false, "don't publish audit evidence to the evidence branch and PR comment (logged)")
+	readyCmd.Flags().BoolVar(&noPublish, "no-publish", false, "don't publish audit evidence as a PR comment (logged)")
 	cmd("propagate <id>", "Merge each parent into its children, parent-first", 1, func(args []string) error {
 		return cmdPropagate(a, args[0])
 	})
@@ -199,7 +199,7 @@ func (a *App) rootCmd() *cobra.Command {
 		return cmdEvidenceLs(a, args[0])
 	})
 	jsonFlag(c)
-	evSub("publish <id>", "Push a PR's current captures to the evidence branch and link them in a PR comment", func(args []string) error {
+	evSub("publish <id>", "Upload a PR's current captures as attachments of its evidence comment", func(args []string) error {
 		return cmdEvidencePublish(a, args[0])
 	})
 
