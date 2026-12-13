@@ -3,47 +3,49 @@ package cli
 import (
 	"fmt"
 	"os"
-	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 
+	"github.com/Stegnerd/prstk/internal/gh"
 	"github.com/Stegnerd/prstk/internal/plan"
 )
 
 // EvidenceCommentMarker starts the one audit-evidence comment prstk keeps on
-// a PR; publish edits the comment that starts with it instead of posting a
-// second one.
+// a PR; each publish posts a new comment and deletes every older one that
+// starts with it.
 const EvidenceCommentMarker = "<!-- prstk:evidence -->"
 
-// maxPublishBytes is the largest capture publish pushes (GitHub warns above
-// 50 MB); a variable so tests can lower it.
-var maxPublishBytes int64 = 50 << 20
+// publishLimits is the largest capture publish uploads, per kind: gh's own
+// limits for --attach (GitHub refuses videos over 10 MB on a free plan; gh
+// surfaces that error). A variable so tests can lower it.
+var publishLimits = map[plan.EvidenceKind]int64{
+	plan.KindImage: 10 << 20,
+	plan.KindVideo: 100 << 20,
+}
 
-// beforeEvidencePush runs before each push attempt; tests use it to race
-// another publisher.
-var beforeEvidencePush = func(attempt int) {}
+// evidenceBranchWarning is printed when config.yaml still sets evidence_branch.
+const evidenceBranchWarning = "evidence_branch in config.yaml is ignored: evidence is now uploaded as PR attachments"
 
-// publishFile is one capture going onto the evidence branch.
+// publishFile is one capture going into the evidence comment.
 type publishFile struct {
 	item  plan.EvidenceItem
 	local string // absolute path under the PR's evidence dir
-	path  string // path in the evidence branch: <initiative>/<id>/<phase>/<file>
-	blob  string
 }
 
 type publishResult struct {
-	Branch    string
-	SHA       string // evidence commit the comment links to
-	Committed bool   // false when the tree was unchanged and the tip was reused
 	CommentID int64
-	Created   bool // comment created (false: edited)
+	Files     int
+	Deleted   []int64  // older evidence comments removed
+	Warnings  []string // cleanup that failed; the new comment is up regardless
 }
 
-func (r publishResult) verb() string {
-	if r.Created {
-		return "created"
+func (r publishResult) warnSuffix() string {
+	s := ""
+	for _, w := range r.Warnings {
+		s += " · ⚠ " + w
 	}
-	return "updated"
+	return s
 }
 
 func byteLimit(n int64) string {
@@ -73,11 +75,11 @@ func cmdEvidencePublish(a *App, id string) error {
 }
 
 func publishSummary(p *plan.Spec, r publishResult) string {
-	s := fmt.Sprintf("%s evidence published to %s@%s", p.ID, r.Branch, shortSHA(r.SHA))
-	if !r.Committed {
-		s += " (unchanged)"
+	s := fmt.Sprintf("%s evidence published · comment %d on #%d (%d files", p.ID, r.CommentID, p.PRNumber, r.Files)
+	if len(r.Deleted) > 0 {
+		s += fmt.Sprintf(", replaced %d old", len(r.Deleted))
 	}
-	return s + fmt.Sprintf(" · comment %d %s on #%d", r.CommentID, r.verb(), p.PRNumber)
+	return s + ")" + r.warnSuffix()
 }
 
 // readyPublish is ready's publish step, after the evidence gate. It does
@@ -104,15 +106,18 @@ func (a *App) readyPublish(in *plan.Initiative, p *plan.Spec, noPublish bool) (s
 	if err != nil {
 		return "", fmt.Errorf("publishing audit evidence failed: %w\nfix it and re-run prstk ready %s, or pass --no-publish", err, p.ID)
 	}
-	return fmt.Sprintf(" · evidence published (%s@%s)", r.Branch, shortSHA(r.SHA)), nil
+	return fmt.Sprintf(" · evidence published (comment %d)", r.CommentID) + r.warnSuffix(), nil
 }
 
-// publishEvidence commits p's current captures (newest before and after per
-// step) to the evidence branch with git plumbing, pushes it without force,
-// and creates or edits the PR's one evidence comment. It never touches a
-// worktree, the index or the checked-out branch.
+// publishEvidence uploads p's current captures (newest before and after per
+// step) as attachments of a new evidence comment with gh pr comment --attach,
+// then deletes every older evidence comment on the PR. If the upload fails,
+// the old comment stays, so the PR always keeps its last good evidence.
 func (a *App) publishEvidence(in *plan.Initiative, p *plan.Spec) (publishResult, error) {
-	r := publishResult{Branch: in.Config.EvidenceBranchName()}
+	var r publishResult
+	if in.Config.EvidenceBranchIgnored() {
+		a.out("⚠ %s", evidenceBranchWarning)
+	}
 	if p.PRNumber <= 0 {
 		return r, fmt.Errorf("%s has no GitHub PR yet; run prstk open %s first", p.ID, p.ID)
 	}
@@ -124,22 +129,26 @@ func (a *App) publishEvidence(in *plan.Initiative, p *plan.Spec) (publishResult,
 		return r, err
 	}
 	pairs := m.Pairs()
-	prefix := in.Name + "/" + p.ID
-	var files []*publishFile
+	var files []publishFile
 	for _, pr := range pairs {
 		for _, it := range []*plan.EvidenceItem{pr.Before, pr.After} {
-			if it == nil {
-				continue
+			if it != nil {
+				files = append(files, publishFile{item: *it, local: p.EvidenceFilePath(*it)})
 			}
-			files = append(files, &publishFile{
-				item:  *it,
-				local: p.EvidenceFilePath(*it),
-				path:  path.Join(prefix, string(it.Phase), it.File),
-			})
 		}
 	}
 	if len(files) == 0 {
 		return r, fmt.Errorf("%s has no captures to publish", p.ID)
+	}
+	ok, err := a.GH.SupportsAttach()
+	if err != nil {
+		return r, err
+	}
+	if !ok {
+		return r, fmt.Errorf("gh has no --attach; upgrade to gh 2.107.0 or later (prstk doctor checks it)")
+	}
+	if len(files) > gh.MaxAttachments {
+		return r, fmt.Errorf("%s has %d captures to publish; a comment takes at most %d attachments", p.ID, len(files), gh.MaxAttachments)
 	}
 	for _, f := range files {
 		fi, err := os.Lstat(f.local)
@@ -149,82 +158,17 @@ func (a *App) publishEvidence(in *plan.Initiative, p *plan.Spec) (publishResult,
 		if !fi.Mode().IsRegular() {
 			return r, fmt.Errorf("capture %s is not a regular file", f.local)
 		}
-		if fi.Size() > maxPublishBytes {
-			return r, fmt.Errorf("capture %s is %d bytes, over the %s publish limit; re-capture it smaller (prstk evidence add %s --phase %s --step %d --file <smaller file>)",
-				f.local, fi.Size(), byteLimit(maxPublishBytes), p.ID, f.item.Phase, f.item.Step)
+		if fi.Size() == 0 {
+			return r, fmt.Errorf("capture %s is empty; re-capture it (prstk evidence add %s --phase %s --step %d --file <file>)",
+				f.local, p.ID, f.item.Phase, f.item.Step)
 		}
-	}
-	repo, err := a.repoPath(in)
-	if err != nil {
-		return r, err
-	}
-	if _, err := a.Git.Run(repo, "check-ref-format", "--branch", r.Branch); err != nil {
-		return r, fmt.Errorf("evidence_branch %q is not a valid branch name", r.Branch)
-	}
-
-	// Store the blobs.
-	var paths []string
-	for _, f := range files {
-		paths = append(paths, f.local)
-	}
-	out, err := a.Git.RunWith(repo, nil, strings.Join(paths, "\n")+"\n", "hash-object", "-w", "--stdin-paths")
-	if err != nil {
-		return r, err
-	}
-	blobs := strings.Fields(out)
-	if len(blobs) != len(files) {
-		return r, fmt.Errorf("git hash-object returned %d ids for %d files", len(blobs), len(files))
-	}
-	for i, f := range files {
-		f.blob = blobs[i]
-	}
-
-	// Commit on top of origin's tip and push; on a rejected push, rebuild on
-	// the new tip once.
-	for attempt := 0; ; attempt++ {
-		tip, err := a.evidenceTip(repo, r.Branch)
-		if err != nil {
-			return r, err
+		limit, known := publishLimits[f.item.Kind]
+		if !known {
+			return r, fmt.Errorf("capture %s has unknown kind %q", f.local, f.item.Kind)
 		}
-		tree, err := a.evidenceTree(repo, tip, prefix, files)
-		if err != nil {
-			return r, err
-		}
-		if tip != "" {
-			tipTree, err := a.Git.Run(repo, "rev-parse", tip+"^{tree}")
-			if err != nil {
-				return r, err
-			}
-			if tipTree == tree {
-				r.SHA = tip
-				break
-			}
-		}
-		args := []string{"commit-tree", tree, "-m", fmt.Sprintf("prstk evidence: %s (#%d)", prefix, p.PRNumber)}
-		if tip != "" {
-			args = append(args, "-p", tip)
-		}
-		sha, err := a.Git.Run(repo, args...)
-		if err != nil {
-			return r, err
-		}
-		beforeEvidencePush(attempt)
-		_, perr := a.Git.Run(repo, "push", "origin", sha+":refs/heads/"+r.Branch)
-		if perr == nil {
-			r.SHA, r.Committed = sha, true
-			break
-		}
-		if attempt > 0 {
-			return r, fmt.Errorf("push to origin/%s was rejected again after rebuilding on the new tip (another publish in progress?); re-run to retry: %w", r.Branch, perr)
-		}
-		// Retry only when someone else moved the branch; otherwise the
-		// failure isn't a race and retrying won't help.
-		newTip, err := a.evidenceTip(repo, r.Branch)
-		if err != nil {
-			return r, fmt.Errorf("%w (and re-fetching failed: %v)", perr, err)
-		}
-		if newTip == tip {
-			return r, perr
+		if fi.Size() > limit {
+			return r, fmt.Errorf("capture %s is %d bytes, over the %s publish limit for %ss; re-capture it smaller (prstk evidence add %s --phase %s --step %d --file <smaller file>)",
+				f.local, fi.Size(), byteLimit(limit), f.item.Kind, p.ID, f.item.Phase, f.item.Step)
 		}
 	}
 
@@ -233,87 +177,102 @@ func (a *App) publishEvidence(in *plan.Initiative, p *plan.Spec) (publishResult,
 		head = h
 	}
 	body := evidenceComment(evidenceCommentOpts{
-		Repo: in.Meta.Repo, Level: p.Evidence, Branch: r.Branch, SHA: r.SHA, Prefix: prefix,
-		Pairs: pairs, Head: head, SkipReason: lastReadySkip(in, p.ID),
+		Level: p.Evidence, Pairs: pairs, Head: head, SkipReason: lastReadySkip(in, p.ID),
 	})
-	comments, err := a.GH.Comments(in.Meta.Repo, p.PRNumber)
+
+	// Stage the body and the captures side by side, so the body's short
+	// relative references resolve against the body file's directory.
+	tmp, err := os.MkdirTemp("", "prstk-evidence-")
 	if err != nil {
 		return r, err
+	}
+	defer os.RemoveAll(tmp)
+	var atts []gh.Attachment
+	for _, f := range files {
+		dst := filepath.Join(tmp, filepath.FromSlash(attachRel(f.item)))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return r, err
+		}
+		// gh stats and opens the path (following the link) and matches body
+		// references by the path as given, so a symlink is enough.
+		if err := os.Symlink(f.local, dst); err != nil {
+			return r, err
+		}
+		att := gh.Attachment{Path: dst}
+		if f.item.Kind == plan.KindImage { // gh refuses alt text on a video
+			att.Alt = captionOr(f.item)
+		}
+		atts = append(atts, att)
+	}
+	bodyFile := filepath.Join(tmp, "comment.md")
+	if err := os.WriteFile(bodyFile, []byte(body), 0o644); err != nil {
+		return r, err
+	}
+
+	repo, n := in.Meta.Repo, p.PRNumber
+	id, err := a.GH.CreateCommentWithAttachments(repo, n, bodyFile, atts)
+	if err != nil {
+		if id != 0 {
+			// Some uploads failed but gh posted a partial comment: remove it
+			// so the previous evidence comment stays the only one.
+			if derr := a.GH.DeleteComment(repo, id); derr != nil {
+				return r, fmt.Errorf("%w; the partial evidence comment %d could not be deleted (%v): delete it by hand", err, id, derr)
+			}
+			return r, fmt.Errorf("upload failed; the partial evidence comment %d was deleted and the previous evidence comment is kept: %w", id, err)
+		}
+		return r, err
+	}
+	r.CommentID, r.Files = id, len(atts)
+
+	comments, err := a.GH.Comments(repo, n)
+	if err != nil {
+		r.Warnings = append(r.Warnings, fmt.Sprintf("couldn't list comments to remove older evidence comments: %v", err))
 	}
 	for _, c := range comments {
-		if strings.HasPrefix(strings.TrimSpace(c.Body), EvidenceCommentMarker) {
-			r.CommentID = c.ID
-			break
+		if c.ID == id || !strings.HasPrefix(strings.TrimSpace(c.Body), EvidenceCommentMarker) {
+			continue
 		}
+		if err := a.GH.DeleteComment(repo, c.ID); err != nil {
+			r.Warnings = append(r.Warnings, fmt.Sprintf("couldn't delete old evidence comment %d (the next publish retries): %v", c.ID, err))
+			continue
+		}
+		r.Deleted = append(r.Deleted, c.ID)
 	}
-	if r.CommentID != 0 {
-		err = a.GH.EditComment(in.Meta.Repo, r.CommentID, body)
-	} else {
-		r.Created = true
-		r.CommentID, err = a.GH.CreateComment(in.Meta.Repo, p.PRNumber, body)
+
+	entry := fmt.Sprintf("evidence publish %s → comment #%d (%d files", p.ID, id, r.Files)
+	if len(r.Deleted) > 0 {
+		var ds []string
+		for _, d := range r.Deleted {
+			ds = append(ds, fmt.Sprintf("#%d", d))
+		}
+		entry += "; deleted " + strings.Join(ds, ", ")
 	}
-	if err != nil {
-		return r, err
-	}
-	if err := in.AppendLog(a.Now(), "evidence", fmt.Sprintf("evidence publish %s → %s@%s (comment #%d %s)", p.ID, r.Branch, shortSHA(r.SHA), r.CommentID, r.verb())); err != nil {
+	if err := in.AppendLog(a.Now(), "evidence", entry+")"); err != nil {
 		return r, err
 	}
 	return r, nil
 }
 
-// evidenceTip fetches the evidence branch from origin and returns its tip,
-// or "" when origin has no such branch yet (first publish).
-func (a *App) evidenceTip(repo, branch string) (string, error) {
-	ref := "refs/heads/" + branch
-	out, err := a.Git.Run(repo, "ls-remote", "origin", ref)
-	if err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(out) == "" {
-		return "", nil
-	}
-	track := "refs/remotes/origin/" + branch
-	if _, err := a.Git.Run(repo, "fetch", "--no-tags", "origin", "+"+ref+":"+track); err != nil {
-		return "", err
-	}
-	return a.Git.Run(repo, "rev-parse", "--verify", track+"^{commit}")
+// attachRel is the slash-separated path of it's staged copy relative to the
+// comment body: <phase>/<step>-<file>, the file name limited to
+// [A-Za-z0-9._-] so the markdown reference needs no escaping.
+func attachRel(it plan.EvidenceItem) string {
+	name := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			return r
+		}
+		return '-'
+	}, it.File)
+	return fmt.Sprintf("%s/%02d-%s", it.Phase, it.Step, name)
 }
 
-// evidenceTree builds, in a temporary index, tip's tree with prefix's subtree
-// replaced by files, and returns the tree id.
-func (a *App) evidenceTree(repo, tip, prefix string, files []*publishFile) (string, error) {
-	dir, err := os.MkdirTemp("", "prstk-evidence-")
-	if err != nil {
-		return "", err
+// captionOr is it's trimmed caption, or its file name when it has none.
+func captionOr(it plan.EvidenceItem) string {
+	if c := strings.TrimSpace(it.Caption); c != "" {
+		return c
 	}
-	defer os.RemoveAll(dir)
-	env := []string{"GIT_INDEX_FILE=" + dir + "/index"}
-	run := func(stdin string, args ...string) (string, error) { return a.Git.RunWith(repo, env, stdin, args...) }
-	if tip != "" {
-		_, err = run("", "read-tree", tip)
-	} else {
-		_, err = run("", "read-tree", "--empty")
-	}
-	if err != nil {
-		return "", err
-	}
-	old, err := run("", "ls-files", "-z", "--", ":(top,literal)"+prefix+"/")
-	if err != nil {
-		return "", err
-	}
-	var info strings.Builder
-	for _, p := range strings.Split(old, "\x00") {
-		if p != "" {
-			fmt.Fprintf(&info, "0 0000000000000000000000000000000000000000\t%s\n", p)
-		}
-	}
-	for _, f := range files {
-		fmt.Fprintf(&info, "100644 %s\t%s\n", f.blob, f.path)
-	}
-	if _, err := run(info.String(), "update-index", "--index-info"); err != nil {
-		return "", err
-	}
-	return run("", "write-tree")
+	return it.File
 }
 
 var readySkipRe = regexp.MustCompile(`(?m)^(\S+) gate skipped at ready: (.*)$`)
@@ -336,19 +295,20 @@ func lastReadySkip(in *plan.Initiative, id string) string {
 // ---- comment ----
 
 type evidenceCommentOpts struct {
-	Repo, Level, Branch, SHA string
-	Prefix                   string // <initiative>/<id>
-	Pairs                    []plan.EvidencePair
-	Head                     string // worktree HEAD; "" when unknown (no stale marks)
-	SkipReason               string // latest ready-gate skip reason, for "no after captures"
+	Level      string
+	Pairs      []plan.EvidencePair
+	Head       string // worktree HEAD; "" when unknown (no stale marks)
+	SkipReason string // latest ready-gate skip reason, for "no after captures"
 }
 
-// evidenceComment renders the PR's evidence comment. Every link is pinned to
-// the evidence commit, so later publishes don't change old links.
+// evidenceComment renders the body file of the PR's evidence comment. Every
+// capture is referenced by its path relative to the body file (attachRel);
+// gh rewrites each reference to the uploaded asset's URL. An image sits in
+// the table. A video can't: GitHub only plays a video whose URL is a
+// paragraph of its own, so its cell points below the table, where each video
+// gets a heading and a `![](./path)` alone in a paragraph, which gh replaces
+// with the bare asset URL.
 func evidenceComment(o evidenceCommentOpts) string {
-	blob := func(it plan.EvidenceItem) string {
-		return fmt.Sprintf("https://github.com/%s/blob/%s/%s/%s/%s?raw=true", o.Repo, o.SHA, o.Prefix, it.Phase, it.File)
-	}
 	// The capture commit is the HEAD the newest after capture was taken at.
 	var newest *plan.EvidenceItem
 	for i := range o.Pairs {
@@ -368,7 +328,7 @@ func evidenceComment(o evidenceCommentOpts) string {
 	if capture != "" {
 		fmt.Fprintf(&b, " · **After captures at:** `%s`", shortSHA(capture))
 	}
-	fmt.Fprintf(&b, " · **Files:** [`%s@%s`](https://github.com/%s/tree/%s/%s)\n\n", o.Branch, shortSHA(o.SHA), o.Repo, o.SHA, o.Prefix)
+	b.WriteString("\n\n")
 	if !hasAfter {
 		if o.SkipReason != "" {
 			fmt.Fprintf(&b, "No after captures (skipped: %s).\n\n", cellText(o.SkipReason))
@@ -377,20 +337,18 @@ func evidenceComment(o evidenceCommentOpts) string {
 		}
 	}
 	b.WriteString("| Step | Before | After |\n| --- | --- | --- |\n")
+	var videos []plan.EvidenceItem
 	cell := func(it *plan.EvidenceItem, after bool) string {
 		if it == nil {
 			return "—"
 		}
 		caption := strings.TrimSpace(it.Caption)
-		label := caption
-		if label == "" {
-			label = it.File
-		}
 		var media string
 		if it.Kind == plan.KindVideo {
-			media = fmt.Sprintf("[▶ %s (video)](%s)", linkText(label), blob(*it))
+			media = "▶ video below"
+			videos = append(videos, *it)
 		} else {
-			media = fmt.Sprintf("![%s](%s)", linkText(label), blob(*it))
+			media = fmt.Sprintf("![%s](./%s)", linkText(captionOr(*it)), attachRel(*it))
 		}
 		meta := "`" + shortSHA(it.Commit) + "`"
 		if caption != "" {
@@ -404,7 +362,10 @@ func evidenceComment(o evidenceCommentOpts) string {
 	for _, pr := range o.Pairs {
 		fmt.Fprintf(&b, "| %d | %s | %s |\n", pr.Step, cell(pr.Before, false), cell(pr.After, true))
 	}
-	fmt.Fprintf(&b, "\n<sub>Published by `prstk evidence publish`. Links are pinned to commit `%s` of the `%s` branch: don't delete that branch or merge it anywhere.</sub>\n\n", shortSHA(o.SHA), o.Branch)
+	for _, v := range videos {
+		fmt.Fprintf(&b, "\n#### Step %d · %s\n\n![](./%s)\n", v.Step, v.Phase, attachRel(v))
+	}
+	b.WriteString("\n<sub>Published by `prstk evidence publish`. A later publish replaces this comment.</sub>\n\n")
 	// So feedback --from-gh doesn't import this comment as human feedback.
 	b.WriteString(plan.DirectorMarker + "\n")
 	return b.String()
