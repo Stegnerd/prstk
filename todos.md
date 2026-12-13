@@ -45,7 +45,7 @@ From the todo-followups initiative (2026-11-06, PRs #13–#18).
 
 ## One-off
 
-- [ ] **First real publish.** The attachment publish has only run against a fake `gh` in tests. On the next evidence PR, check that `prstk ready` uploads the attachments, that the new evidence comment replaces the old one, and that the images (and a video, if any) render. Reworded for the attachment path (`gh pr comment --attach`); until then it has only run against a fake `gh`.
+- [ ] **First real publish.** The attachment publish has only run against a fake `gh` in tests. On the next evidence PR, check that `prstk ready` uploads the attachments, that the new evidence comment replaces the old one, and that the images (and a video, if any) render.
 
 ---
 
