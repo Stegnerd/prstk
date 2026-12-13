@@ -218,6 +218,7 @@ func (a *App) publishEvidence(in *plan.Initiative, p *plan.Spec) (publishResult,
 			if derr := a.GH.DeleteComment(repo, id); derr != nil {
 				return r, fmt.Errorf("%w; the partial evidence comment %d could not be deleted (%v): delete it by hand", err, id, derr)
 			}
+			return r, fmt.Errorf("upload failed; the partial evidence comment %d was deleted and the previous evidence comment is kept: %w", id, err)
 		}
 		return r, err
 	}

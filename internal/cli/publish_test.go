@@ -182,7 +182,7 @@ func TestEvidencePublishPartialFailureKeepsOld(t *testing.T) {
 
 	e.gh.FailPartialAttach = true
 	_, se, code := e.try("evidence", "publish", "01")
-	if code != 1 || !strings.Contains(se, "partial upload failure") {
+	if code != 1 || !strings.Contains(se, "upload failed; the partial evidence comment 5002 was deleted and the previous evidence comment is kept: ") || !strings.Contains(se, "partial upload failure") {
 		t.Fatalf("partial: %d %s", code, se)
 	}
 	if ids := e.commentIDs(101); fmt.Sprint(ids) != "[5001]" {
