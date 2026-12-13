@@ -2,6 +2,7 @@ package gh
 
 import (
 	"fmt"
+	"os"
 	"sync"
 )
 
@@ -21,6 +22,26 @@ type Fake struct {
 	// first (Comments, CreateComment and EditComment use it).
 	IssueComments map[int][]FakeComment
 	nextComment   int64
+	// AttachCalls records every CreateCommentWithAttachments call that passed
+	// validation, in order.
+	AttachCalls []FakeAttachCall
+	// FailPartialAttach makes the next CreateCommentWithAttachments post the
+	// comment and then return its id with an error (some uploads failed).
+	FailPartialAttach bool
+	// NoAttach makes SupportsAttach report false (an old gh).
+	NoAttach bool
+	// AttachProbeErr makes SupportsAttach return this error (gh can't run).
+	AttachProbeErr error
+}
+
+// FakeAttachCall is one recorded CreateCommentWithAttachments call.
+type FakeAttachCall struct {
+	Repo     string
+	N        int
+	BodyFile string
+	Body     string // contents of BodyFile when the call was made ("" if unreadable)
+	Files    []Attachment
+	ID       int64 // id of the comment created (0 when the call failed outright)
 }
 
 // FakeComment is one conversation comment.
@@ -219,6 +240,65 @@ func (f *Fake) EditComment(repo string, id int64, body string) error {
 		}
 	}
 	return fmt.Errorf("no comment %d", id)
+}
+
+// CreateCommentWithAttachments validates like Exec, then records the call and
+// posts a comment whose body is the body file's contents. FailOn[
+// "CreateCommentWithAttachments"] fails once with nothing posted;
+// FailPartialAttach posts the comment and returns its id with an error.
+func (f *Fake) CreateCommentWithAttachments(repo string, n int, bodyFile string, files []Attachment) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, err := attachArgs(repo, n, bodyFile, files); err != nil {
+		return 0, err
+	}
+	if err := f.fail("CreateCommentWithAttachments"); err != nil {
+		return 0, err
+	}
+	if _, err := f.get(n); err != nil {
+		return 0, err
+	}
+	b, _ := os.ReadFile(bodyFile)
+	f.nextComment++
+	id := f.nextComment
+	f.IssueComments[n] = append(f.IssueComments[n], FakeComment{ID: id, Body: string(b)})
+	f.AttachCalls = append(f.AttachCalls, FakeAttachCall{Repo: repo, N: n, BodyFile: bodyFile, Body: string(b), Files: append([]Attachment(nil), files...), ID: id})
+	f.Calls = append(f.Calls, fmt.Sprintf("comment-attach #%d → %d (%d files)", n, id, len(files)))
+	if f.FailPartialAttach {
+		f.FailPartialAttach = false
+		return id, fmt.Errorf("fake partial upload failure (comment %d posted)", id)
+	}
+	return id, nil
+}
+
+// DeleteComment removes conversation comment id; an unknown id is a no-op
+// (Exec treats a 404 as success).
+func (f *Fake) DeleteComment(repo string, id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.fail("DeleteComment"); err != nil {
+		return err
+	}
+	for n, cs := range f.IssueComments {
+		for i := range cs {
+			if cs[i].ID == id {
+				f.IssueComments[n] = append(append([]FakeComment(nil), cs[:i]...), cs[i+1:]...)
+				f.Calls = append(f.Calls, fmt.Sprintf("comment-delete #%d %d", n, id))
+				return nil
+			}
+		}
+	}
+	f.Calls = append(f.Calls, fmt.Sprintf("comment-delete missing %d", id))
+	return nil
+}
+
+func (f *Fake) SupportsAttach() (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.AttachProbeErr != nil {
+		return false, f.AttachProbeErr
+	}
+	return !f.NoAttach, nil
 }
 
 func (f *Fake) AuthStatus() error { return nil }

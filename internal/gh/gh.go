@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,7 +48,33 @@ type Client interface {
 	CreateComment(repo string, n int, body string) (int64, error)
 	// EditComment replaces the body of conversation comment id.
 	EditComment(repo string, id int64, body string) error
+	// CreateCommentWithAttachments runs
+	//   gh pr comment <n> -R <repo> --body-file <bodyFile> --attach '<path>#<alt>' ...
+	// bodyFile is a path (not stdin), so relative references in it, like
+	// ![alt](./before/01.png), resolve against its directory and get rewritten by
+	// gh to the uploaded asset URLs. Returns the new comment's id, parsed from the
+	// printed URL (…#issuecomment-<id>). On a partial failure (some uploads failed,
+	// gh still posted the comment and printed its URL, exit non-zero) it returns
+	// the id AND a non-nil error, so the caller can delete the half-posted comment.
+	// At most MaxAttachments attachments.
+	CreateCommentWithAttachments(repo string, n int, bodyFile string, files []Attachment) (int64, error)
+	// DeleteComment deletes conversation (issue) comment id. A 404 (already
+	// gone) is not an error.
+	DeleteComment(repo string, id int64) error
+	// SupportsAttach reports whether the installed gh's `pr comment` has
+	// --attach (probes `gh pr comment --help`; no version parsing). It returns
+	// an error only when gh can't run at all.
+	SupportsAttach() (bool, error)
 	AuthStatus() error
+}
+
+// MaxAttachments is the most files gh accepts per --attach command.
+const MaxAttachments = 50
+
+// Attachment is one file to upload with a comment.
+type Attachment struct {
+	Path string // absolute local path; must not contain '#'
+	Alt  string // image alt text; "" means gh's default (the file name). Ignored for video.
 }
 
 // Comment is one conversation comment on a PR.
@@ -74,6 +102,17 @@ type Logger func(format string, args ...any)
 type Exec struct{ Log Logger }
 
 func (e Exec) run(stdin string, args ...string) (string, error) {
+	out, err := e.runOut(stdin, args...)
+	if err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+// runOut is run, but it also returns stdout when gh fails: gh pr comment
+// --attach prints the new comment's URL and then exits non-zero if some
+// uploads failed.
+func (e Exec) runOut(stdin string, args ...string) (string, error) {
 	cmd := exec.Command("gh", args...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
@@ -85,7 +124,11 @@ func (e Exec) run(stdin string, args ...string) (string, error) {
 		e.Log("gh %s → err=%v\n%s%s", strings.Join(args, " "), err, out.String(), errb.String())
 	}
 	if err != nil {
-		return "", fmt.Errorf("gh %s: %v: %s", args[0]+" "+args[1], err, strings.TrimSpace(errb.String()))
+		name := args[0]
+		if len(args) > 1 {
+			name += " " + args[1]
+		}
+		return strings.TrimSpace(out.String()), fmt.Errorf("gh %s: %v: %s", name, err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimSpace(out.String()), nil
 }
@@ -281,4 +324,96 @@ func (e Exec) CreateComment(repo string, n int, body string) (int64, error) {
 func (e Exec) EditComment(repo string, id int64, body string) error {
 	_, err := e.apiBody("PATCH", fmt.Sprintf("repos/%s/issues/comments/%d", repo, id), body)
 	return err
+}
+
+// attachArgs builds the gh arguments for CreateCommentWithAttachments and
+// validates the input before gh runs.
+//
+// gh (cli/cli internal/attachments SplitFileArg) reads '<file>#<alt>': if the
+// whole argument is an existing path it is the file; otherwise it scans the
+// '#'s from the last to the first and takes the longest prefix that exists as
+// the path, so a '#' inside the alt text is fine as long as the path itself has
+// none. prstk builds the paths and never puts '#' in them; that is asserted
+// here so the split can't be ambiguous. Newlines are stripped from alt text
+// (they would corrupt the markdown alt). With no alt the bare path is passed,
+// and gh uses the file name.
+func attachArgs(repo string, n int, bodyFile string, files []Attachment) ([]string, error) {
+	if len(files) > MaxAttachments {
+		return nil, fmt.Errorf("gh --attach accepts at most %d files per command, got %d", MaxAttachments, len(files))
+	}
+	args := []string{"pr", "comment", strconv.Itoa(n), "-R", repo, "--body-file", bodyFile}
+	for _, f := range files {
+		switch {
+		case f.Path == "":
+			return nil, fmt.Errorf("attachment has an empty path")
+		case !filepath.IsAbs(f.Path):
+			return nil, fmt.Errorf("attachment path %q is not absolute", f.Path)
+		case strings.Contains(f.Path, "#"):
+			return nil, fmt.Errorf("attachment path %q contains '#', which gh reads as the alt-text separator", f.Path)
+		}
+		arg := f.Path
+		if alt := cleanAlt(f.Alt); alt != "" {
+			arg += "#" + alt
+		}
+		args = append(args, "--attach", arg)
+	}
+	return args, nil
+}
+
+func cleanAlt(s string) string {
+	s = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(s)
+	return strings.TrimSpace(s)
+}
+
+var commentURLRe = regexp.MustCompile(`#issuecomment-(\d+)\s*$`)
+
+// commentIDFromOutput parses the comment id from the URL gh prints
+// (https://github.com/o/r/pull/12#issuecomment-123), the last line of out.
+func commentIDFromOutput(out string) (int64, bool) {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	m := commentURLRe.FindStringSubmatch(strings.TrimSpace(lines[len(lines)-1]))
+	if m == nil {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return id, true
+}
+
+func (e Exec) CreateCommentWithAttachments(repo string, n int, bodyFile string, files []Attachment) (int64, error) {
+	args, err := attachArgs(repo, n, bodyFile, files)
+	if err != nil {
+		return 0, err
+	}
+	out, runErr := e.runOut("", args...)
+	id, ok := commentIDFromOutput(out)
+	switch {
+	case runErr != nil && ok:
+		// Partial failure: gh posted the comment (with the uploads that worked)
+		// and printed its URL before exiting non-zero.
+		return id, fmt.Errorf("comment %d posted, but gh reported errors: %w", id, runErr)
+	case runErr != nil:
+		return 0, runErr
+	case !ok:
+		return 0, fmt.Errorf("gh pr comment succeeded but printed no comment URL: %q", out)
+	}
+	return id, nil
+}
+
+func (e Exec) DeleteComment(repo string, id int64) error {
+	_, err := e.run("", "api", "-X", "DELETE", fmt.Sprintf("repos/%s/issues/comments/%d", repo, id))
+	if err != nil && strings.Contains(err.Error(), "HTTP 404") {
+		return nil
+	}
+	return err
+}
+
+func (e Exec) SupportsAttach() (bool, error) {
+	out, err := e.run("", "pr", "comment", "--help")
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(out, "--attach"), nil
 }
