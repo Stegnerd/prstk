@@ -251,14 +251,17 @@ func TestSetupCreatesConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.DefaultBase != "develop" || cfg.MaxWorkers != 2 || cfg.Reviewer != "Ada" || cfg.Setup != "" || len(cfg.Check) != 0 || cfg.EvidenceBranch != "" || cfg.EvidencePublish != nil {
+	if cfg.DefaultBase != "develop" || cfg.MaxWorkers != 2 || cfg.Reviewer != "Ada" || cfg.Setup != "" || len(cfg.Check) != 0 || cfg.LegacyEvidenceBranch != "" || cfg.EvidencePublish != nil {
 		t.Fatalf("config: %+v", cfg)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, "config.yaml"))
-	for _, k := range []string{"# setup:", "# check:", "# evidence_branch:", "# evidence_publish:"} {
+	for _, k := range []string{"# setup:", "# check:", "# evidence_publish:"} {
 		if !strings.Contains(string(b), k) {
 			t.Errorf("template lacks %q:\n%s", k, b)
 		}
+	}
+	if strings.Contains(string(b), "evidence_branch") {
+		t.Errorf("template still mentions evidence_branch:\n%s", b)
 	}
 }
 

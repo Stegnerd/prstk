@@ -311,9 +311,10 @@ type Config struct {
 	// Check is the shell commands prstk check runs (default for Go repos:
 	// go vet, gofmt -l, go test).
 	Check []string `yaml:"check"`
-	// EvidenceBranch is the orphan branch prstk evidence publish commits
-	// captures to; "" means DefaultEvidenceBranch.
-	EvidenceBranch string `yaml:"evidence_branch"`
+	// LegacyEvidenceBranch is the old evidence_branch key. Evidence is now
+	// uploaded as PR attachments, so it is ignored; it is still parsed so
+	// publish can warn that it is set.
+	LegacyEvidenceBranch string `yaml:"evidence_branch"`
 	// EvidencePublish turns publishing off when false (nil means true), e.g.
 	// for a public repo whose captures mustn't go public.
 	EvidencePublish *bool `yaml:"evidence_publish"`
@@ -334,15 +335,10 @@ type PriceYAML struct {
 	Output       float64 `yaml:"output"`
 }
 
-// DefaultEvidenceBranch is the evidence branch when config.yaml sets none.
-const DefaultEvidenceBranch = "prstk-evidence"
-
-// EvidenceBranchName returns the trimmed EvidenceBranch, or "prstk-evidence".
-func (c Config) EvidenceBranchName() string {
-	if b := strings.TrimSpace(c.EvidenceBranch); b != "" {
-		return b
-	}
-	return DefaultEvidenceBranch
+// EvidenceBranchIgnored reports whether config.yaml still sets the
+// evidence_branch key, which publish ignores (and warns about).
+func (c Config) EvidenceBranchIgnored() bool {
+	return strings.TrimSpace(c.LegacyEvidenceBranch) != ""
 }
 
 // PublishEvidence reports whether evidence publishing is on (the default).

@@ -331,9 +331,6 @@ func configTemplate(base, reviewer string) string {
 #   - go vet ./...
 #   - go test ./...
 
-# Orphan branch that audit evidence is published to (default: prstk-evidence).
-# evidence_branch: prstk-evidence
-
 # false: never publish evidence captures to GitHub (e.g. a public repo).
 # evidence_publish: false
 `)

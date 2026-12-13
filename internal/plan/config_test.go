@@ -37,12 +37,13 @@ func TestLoadConfigReviewer(t *testing.T) {
 func TestEvidenceConfig(t *testing.T) {
 	dir := t.TempDir()
 	c, _ := LoadConfig(dir)
-	if c.EvidenceBranchName() != "prstk-evidence" || !c.PublishEvidence() {
-		t.Fatalf("defaults: %q %v", c.EvidenceBranchName(), c.PublishEvidence())
+	if c.EvidenceBranchIgnored() || !c.PublishEvidence() {
+		t.Fatalf("defaults: %+v %v", c, c.PublishEvidence())
 	}
 	os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("evidence_branch: audit\nevidence_publish: false\n"), 0o644)
 	c, err := LoadConfig(dir)
-	if err != nil || c.EvidenceBranchName() != "audit" || c.PublishEvidence() {
+	// A leftover evidence_branch still loads; it is only reported as ignored.
+	if err != nil || !c.EvidenceBranchIgnored() || c.PublishEvidence() {
 		t.Fatalf("set: %+v %v", c, err)
 	}
 	os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("evidence_publish: true\n"), 0o644)
