@@ -153,6 +153,11 @@ func cmdTeardown(a *App) error {
 	if err != nil {
 		return err
 	}
+	return a.teardownDir(dir)
+}
+
+// teardownDir archives the initiative at dir (see cmdTeardown).
+func (a *App) teardownDir(dir string) error {
 	lock, err := plan.AcquireLock(filepath.Join(dir, ".lock"), 30*time.Second)
 	if err != nil {
 		return err
@@ -176,6 +181,9 @@ func cmdTeardown(a *App) error {
 	}
 	if len(open) > 0 {
 		return fmt.Errorf("refusing: not merged/abandoned: %s", strings.Join(open, ", "))
+	}
+	if err := a.nextPhaseOffAnchor(in); err != nil {
+		return err
 	}
 	wtDir := filepath.Join(dir, "worktrees")
 	wts, _ := os.ReadDir(wtDir)
@@ -235,5 +243,49 @@ func cmdTeardown(a *App) error {
 		}
 	}
 	a.out("archived %s → %s/ · removed %d worktree(s) · current cleared", in.Name, archive, len(wts))
+	return nil
+}
+
+// nextPhaseOffAnchor refuses tearing down phase n-1 while an open root PR
+// of phase n still has phase n-1's anchor branch as its GitHub base (a
+// retarget at merged failed): archiving would hide the anchor, and the PR
+// would merge into a dead branch.
+func (a *App) nextPhaseOffAnchor(in *plan.Initiative) error {
+	if !in.InEpic() || in.Archived() {
+		return nil
+	}
+	e, err := in.Epic()
+	if err != nil {
+		return nil
+	}
+	n := in.Meta.Phase + 1
+	if e.Phase(n) == nil {
+		return nil
+	}
+	nx, err := e.LoadPhase(n)
+	if err != nil || nx.Archived() {
+		return nil
+	}
+	anchor := in.PR(nx.Meta.Anchor)
+	if anchor == nil {
+		return nil
+	}
+	var stuck []string
+	for _, r := range nx.PRs {
+		if r.Parent != "" || r.PRNumber <= 0 || r.Status == plan.Merged || r.Status == plan.Abandoned {
+			continue
+		}
+		info, err := a.GH.View(nx.Meta.Repo, r.PRNumber)
+		if err != nil {
+			return fmt.Errorf("refusing: can't check phase %d PR #%d's base: %w", n, r.PRNumber, err)
+		}
+		if info.State == "OPEN" && info.BaseRef == anchor.Branch {
+			stuck = append(stuck, fmt.Sprintf("#%d (%s)", r.PRNumber, r.ID))
+		}
+	}
+	if len(stuck) > 0 {
+		return fmt.Errorf("refusing: phase %d PR(s) %s still target anchor %d/%s's branch %s; retarget them (gh pr edit <n> --base %s, or re-run merged %s)",
+			n, strings.Join(stuck, ", "), in.Meta.Phase, anchor.ID, anchor.Branch, nx.Meta.BaseBranch, anchor.ID)
+	}
 	return nil
 }
