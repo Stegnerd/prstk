@@ -64,6 +64,10 @@ func cmdAssign(a *App, id, worker string, ignoreConflicts bool) error {
 			return "", fmt.Errorf("%s can't be assigned (%s); needs to be ready or fix-pending", id, why)
 		}
 		if !already {
+			// A stale phase (or a missing epic) assigns nothing, new or fix.
+			if err := in.PhaseGate(); err != nil {
+				return "", fmt.Errorf("%s can't be assigned: %w", id, err)
+			}
 			if in.SlotsUsed() >= in.MaxWorkers() {
 				return "", fmt.Errorf("no free slot (%d/%d used)", in.SlotsUsed(), in.MaxWorkers())
 			}

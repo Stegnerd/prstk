@@ -95,58 +95,12 @@ func cmdInit(a *App, slug, base string) error {
 	if err != nil {
 		return err
 	}
-	if base == "" {
-		base = cfg.DefaultBase
+	if base, err = a.checkBase(rc, cfg, base); err != nil {
+		return err
 	}
-	if base == "" {
-		base = "develop"
-	}
-	if !a.Git.RemoteBranchExists(rc.path, base) {
-		return fmt.Errorf("base branch %q doesn't exist on origin", base)
-	}
-
-	// Idempotent: reuse an active initiative with the same slug.
-	var dir string
-	names, _ := plan.ListInitiatives(repoDir)
-	for _, n := range names {
-		if strings.HasSuffix(n, "-"+slug) && len(n) == len("2006-01-02-1504-")+len(slug) {
-			dir = filepath.Join(repoDir, n)
-		}
-	}
-	reused := dir != ""
-	now := a.Now()
-	if dir == "" {
-		dir = filepath.Join(repoDir, now.Format("2006-01-02-1504")+"-"+slug)
-	}
-	for _, d := range []string{dir, filepath.Join(dir, "prs"), filepath.Join(dir, "worktrees")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return err
-		}
-	}
-	planPath := filepath.Join(dir, "PLAN.md")
-	if _, err := os.Stat(planPath); errors.Is(err, os.ErrNotExist) {
-		maxW := cfg.MaxWorkers
-		if maxW <= 0 {
-			maxW = 2
-		}
-		in := &plan.Initiative{Dir: dir, Meta: plan.PlanMeta{
-			Initiative: slug, Repo: rc.owner + "/" + rc.name, BaseBranch: base,
-			Created: now, MaxWorkers: maxW, RepoPath: rc.path,
-		}}
-		body := fmt.Sprintf("# %s\n\n## Goal\n\n## Non-goals\n\n## Split rationale\n\n%s\n%s\n", titleCase(slug), render.PlanBegin, render.PlanEnd)
-		if err := in.SavePlan(func(string) string { return body }); err != nil {
-			return err
-		}
-	}
-	logPath := filepath.Join(dir, "LOG.md")
-	if _, err := os.Stat(logPath); errors.Is(err, os.ErrNotExist) {
-		if err := plan.WriteFileAtomic(logPath, []byte("# Log · "+slug+"\n")); err != nil {
-			return err
-		}
-		in := &plan.Initiative{Dir: dir}
-		if err := in.AppendLog(now, "init", fmt.Sprintf("initiative %s on %s/%s, base %s", slug, rc.owner, rc.name, base)); err != nil {
-			return err
-		}
+	dir, reused, err := a.createInitiative(rc, repoDir, plan.PlanMeta{Initiative: slug, BaseBranch: base, MaxWorkers: cfg.MaxWorkers})
+	if err != nil {
+		return err
 	}
 	if err := plan.SetCurrent(repoDir, filepath.Base(dir)); err != nil {
 		return err
@@ -161,6 +115,69 @@ func cmdInit(a *App, slug, base string) error {
 	return a.mutateDir(dir, func(in *plan.Initiative) (string, error) {
 		return fmt.Sprintf("%s %s (base %s) · current", verb, dir, base), nil
 	})
+}
+
+// checkBase defaults base like `prstk init` (config default_base, then
+// develop) and checks it exists on origin.
+func (a *App) checkBase(rc repoContext, cfg plan.Config, base string) (string, error) {
+	if base == "" {
+		base = cfg.DefaultBase
+	}
+	if base == "" {
+		base = "develop"
+	}
+	if !a.Git.RemoteBranchExists(rc.path, base) {
+		return "", fmt.Errorf("base branch %q doesn't exist on origin", base)
+	}
+	return base, nil
+}
+
+// createInitiative creates (or, idempotently, reuses the active initiative
+// with the same slug) <repoDir>/<date>-<slug> with prs/, worktrees/, PLAN.md
+// and LOG.md. meta supplies Initiative (the slug), BaseBranch, MaxWorkers
+// (≤ 0: 2) and the epic fields; Repo, Created and RepoPath are filled in.
+// An existing PLAN.md or LOG.md is left alone. It doesn't touch `current`.
+func (a *App) createInitiative(rc repoContext, repoDir string, meta plan.PlanMeta) (dir string, reused bool, err error) {
+	slug := meta.Initiative
+	names, _ := plan.ListInitiatives(repoDir)
+	for _, n := range names {
+		if strings.HasSuffix(n, "-"+slug) && len(n) == len("2006-01-02-1504-")+len(slug) {
+			dir = filepath.Join(repoDir, n)
+		}
+	}
+	reused = dir != ""
+	now := a.Now()
+	if dir == "" {
+		dir = filepath.Join(repoDir, now.Format("2006-01-02-1504")+"-"+slug)
+	}
+	for _, d := range []string{dir, filepath.Join(dir, "prs"), filepath.Join(dir, "worktrees")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return "", false, err
+		}
+	}
+	planPath := filepath.Join(dir, "PLAN.md")
+	if _, err := os.Stat(planPath); errors.Is(err, os.ErrNotExist) {
+		if meta.MaxWorkers <= 0 {
+			meta.MaxWorkers = 2
+		}
+		meta.Repo, meta.Created, meta.RepoPath = rc.owner+"/"+rc.name, now, rc.path
+		in := &plan.Initiative{Dir: dir, Meta: meta}
+		body := fmt.Sprintf("# %s\n\n## Goal\n\n## Non-goals\n\n## Split rationale\n\n%s\n%s\n", titleCase(slug), render.PlanBegin, render.PlanEnd)
+		if err := in.SavePlan(func(string) string { return body }); err != nil {
+			return "", false, err
+		}
+	}
+	logPath := filepath.Join(dir, "LOG.md")
+	if _, err := os.Stat(logPath); errors.Is(err, os.ErrNotExist) {
+		if err := plan.WriteFileAtomic(logPath, []byte("# Log · "+slug+"\n")); err != nil {
+			return "", false, err
+		}
+		in := &plan.Initiative{Dir: dir}
+		if err := in.AppendLog(now, "init", fmt.Sprintf("initiative %s on %s/%s, base %s", slug, rc.owner, rc.name, meta.BaseBranch)); err != nil {
+			return "", false, err
+		}
+	}
+	return dir, reused, nil
 }
 
 func cmdUse(a *App, name string) error {
@@ -340,11 +357,20 @@ func cmdNext(a *App) error {
 		return err
 	}
 	cands, free := in.Next()
+	gate := in.PhaseGate()
 	if a.jsonOut {
 		if cands == nil {
 			cands = []plan.Candidate{}
 		}
-		return a.printJSON(map[string]any{"free_slots": free, "candidates": cands})
+		v := map[string]any{"free_slots": free, "candidates": cands}
+		if gate != nil {
+			v["phase_gate"] = gate.Error()
+		}
+		return a.printJSON(v)
+	}
+	if gate != nil {
+		a.out("%v", gate)
+		return nil
 	}
 	if len(cands) == 0 {
 		why := "nothing ready"

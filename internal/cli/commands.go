@@ -203,6 +203,8 @@ func (a *App) rootCmd() *cobra.Command {
 		return cmdEvidencePublish(a, args[0])
 	})
 
+	root.AddCommand(a.epicCmd())
+
 	// ---- board / maintenance ----
 	var serve bool
 	var port int
