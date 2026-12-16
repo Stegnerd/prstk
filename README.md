@@ -159,7 +159,7 @@ In another terminal tab:
 prstk board --serve          # http://127.0.0.1:7777  (--port to change)
 ```
 
-- **Index:** every active initiative, plus an **Archived** section.
+- **Index:** every active initiative, plus an **Archived** section. An epic's phases are grouped under one entry for the epic (see [Epics](#epics)).
 - **Board:** a slot bar, status columns, and a stack diagram. When token usage has been collected, a strip at the top shows the initiative's tokens (with the cache-read part stated inline) and estimated cost, split between the director and the workers, and each card carries a small `tokens · cost` badge. The numbers are as fresh as the last prstk command (the strip says when), and a cost that leaves out a model with no known price reads `≥ $X (partial)`.
 - **Card → PR page:** frontmatter, the spec, each director review round, your feedback, a **Usage** table (director, each worker, total), the worker's `notes.md`, and the log entries for that PR.
 - **Log:** every LOG.md entry, filterable by type and PR.
@@ -308,6 +308,10 @@ Decisions such as re-plans, feedback and reviews are recorded with `prstk log <t
 | `merged <id>` | Verify the merge on GitHub; retarget children |
 | `teardown` | Archive the finished initiative |
 | `use <initiative>` | Switch the current initiative |
+| `epic init <slug> --base <b>` · `epic phase [<epic>] <n> <slug> --title … [--anchor <id>]` · `epic anchor [<epic>] <n> <id>` | Create an epic, add its numbered phases, set which PR of the previous phase a phase stacks on |
+| `epic show\|ls\|validate\|next [<epic>]` | Inspect an epic, check it, or list what can start across phases (`show`, `ls`, `validate` take `--json`) |
+| `epic replan --phases 3,4 "…"` · `epic reviewed [<epic>] <n> --note "…"` · `epic log <type> "…"` | Mark later phases stale after a re-plan, clear one once its specs are revised, add an epic LOG entry (these three take `--epic <slug>` where the epic isn't the current one) |
+| `epic handoff [<epic>] [--file f] [--print]` · `epic teardown [<epic>]` | Epic-level handoff point after planning; archive a finished epic |
 | `board [--serve] [--port]` | Write board.html, or serve the live board |
 | `prices [--refresh] [--json]` | Show the token prices in use and where each comes from; `--refresh` fetches the list first |
 
@@ -320,6 +324,7 @@ Decisions such as re-plans, feedback and reviews are recorded with `prstk log <t
   <owner>-<repo>/
     config.yaml                     # optional per-repo config
     current                         # name of the current initiative
+    epics/<slug>/                   # an epic: EPIC.md, LOG.md, HANDOFF.md (its phases are initiatives below)
     <yyyy-mm-dd-hhmm-slug>/         # an active initiative
       PLAN.md                       # director's sections + generated stack/status block
       LOG.md                        # append-only: prstk mechanics + director decisions
@@ -330,17 +335,71 @@ Decisions such as re-plans, feedback and reviews are recorded with `prstk log <t
     _archive/
       <initiative>/                 # torn-down initiative, specs and notes included
       <initiative>.md               # legacy single-file archive (before the dir format)
+      epics/<slug>-<date>/          # torn-down epic
 ```
 
 Each file region has exactly one writer:
 
 | Region | Writer |
 |---|---|
-| spec frontmatter and generated blocks | prstk |
-| PLAN sections and spec bodies | the director |
+| spec frontmatter and generated blocks (EPIC.md's too) | prstk |
+| PLAN sections, spec bodies and EPIC.md's body | the director |
 | `### Round N` review items | `prstk review` |
 | `## Review: <reviewer>` entries | `prstk feedback` |
 | `notes.md` | the worker |
+
+## Epics
+
+Most work fits one stack of PRs. When it doesn't (a rewrite, a migration, anything you'd split into "first this, then that" with more PRs than one director can hold in its head), plan it as an **epic**: an ordered list of **phases**, each one a normal initiative with its own PLAN.md, PRs and board. The director plans every phase up front, so the phases agree on the interfaces between them, and then works them in order.
+
+Phases don't wait for each other to merge. Each phase after the first stacks on one **anchor** PR in the phase before it: the PR whose code the next phase needs. Phase 2's root PRs branch from the anchor's branch, target it on GitHub, and become ready as soon as the anchor passes director review. When you merge the anchor, prstk retargets them to the base branch. Everything else (worktrees, review rounds, `propagate`, `merged`) works inside a phase as before.
+
+A worked example, with two phases for a checkout rewrite. Run it from inside the repo, with the base branch `develop`:
+
+```sh
+# 1. The epic, and phase 1. Each phase is an initiative; --initiative names it.
+prstk epic init checkout --base develop
+prstk epic phase checkout 1 cart --title "Cart model"
+P1=$(prstk epic show checkout | awk '$1=="phase" && $2==1 {print $4}')
+
+# 2. Phase 1's PRs. 02 builds on 01; 03 builds on 02.
+prstk --initiative "$P1" add 01 cart-schema --title "Cart schema"
+prstk --initiative "$P1" add 02 cart-api    --title "Cart API"    --parent 01
+prstk --initiative "$P1" add 03 cart-totals --title "Cart totals" --parent 02
+
+# 3. Phase 2, anchored on phase 1's PR 02 (the code its PRs need).
+prstk epic phase checkout 2 payments --title "Payment flow" --anchor 02
+P2=$(prstk epic show checkout | awk '$1=="phase" && $2==2 {print $4}')
+prstk --initiative "$P2" add 01 payment-intent  --title "Payment intent"
+prstk --initiative "$P2" add 02 payment-webhook --title "Payment webhook" --parent 01
+
+# 4. The director writes the epic's Goal, Phase split and Cross-phase
+#    decisions (in epics/checkout/EPIC.md) and every PR's spec body in both
+#    phases, then checks the lot.
+prstk epic validate checkout
+
+# 5. Work phase 1. `prstk epic next` lists what can start in any phase.
+prstk epic next checkout
+prstk --initiative "$P1" assign 01 --worker w-01
+
+# ... 01 and 02 get built, reviewed, and 02 passes director review ...
+
+# 6. Phase 2's root is now ready: it branches from PR 02's branch and its
+#    PR will target that branch, not develop.
+prstk epic next checkout
+prstk --initiative "$P2" assign 01 --worker w-04
+```
+
+In practice you don't type these: the director does, and you answer its questions, review and merge. What you will see differs from a single stack in a few places:
+
+- **The board.** `prstk board --serve` shows one entry per epic on the index, with its phases under it. The epic page (`/e/<repo>/<epic>/`) lists the phases in order, each with its anchor, a progress bar and a `stale` badge when the director has marked it for re-planning. A phase's own board has a header line `epic checkout · phase 2 of 2` and `stacks on phase 1 / 02`.
+- **Merge order.** A phase-2 root PR shows `⏳ merge after #N (phase 1)` until the anchor is merged. Merge phase 1 from the bottom up through the anchor, then tell the director `merged #N` for each; when the anchor merges, `prstk merged` retargets phase 2's open root PRs to the base branch and says so.
+- **Workers.** The cap (`max_workers`) counts across the whole epic, not per phase, so two slots busy in phase 1 leave none for phase 2.
+- **Re-planning.** If phase 1 turns out different from what phase 3's specs assumed, the director runs `prstk epic replan --phases 3 "…"`. Phase 3 is then **stale**: `next` and `assign` refuse in it until the director has revised its specs and run `prstk epic reviewed 3 --note "…"`. Workers already running in a stale phase keep going; the director messages them.
+- **Fresh director.** Once every phase's specs are written and validate clean, and before anything is assigned, the director can hand off with `prstk epic handoff --file notes.md` and ask you to type `/clear`. The new session resumes from the epic's HANDOFF.md.
+- **Finishing.** When every PR in every phase is `merged` or `abandoned`, `prstk epic teardown` archives each phase and then the epic itself to `_archive/epics/<epic>-<date>/`.
+
+If phase 2 needs the code of two PRs in phase 1, the director re-cuts phase 1 so one of them builds on the other and anchors on the later one: an anchor is always a single PR. The full model, validation rules and command list are in [DESIGN.md](DESIGN.md#epics).
 
 ---
 

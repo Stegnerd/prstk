@@ -25,7 +25,7 @@ The director runs `prstk` directly. There is no "clerk" agent; the CLI's terse o
 
 1. **Only the human reviewer merges.** Nothing in the system merges a PR.
 2. **No history rewriting.** No rebases, no force-pushes, no squash. The reviewer merges with merge commits.
-3. **Formal stacks.** Each PR's GitHub base is its parent's branch (or the initiative base branch if it has no parent).
+3. **Formal stacks.** Each PR's GitHub base is its parent's branch (or the initiative base branch if it has no parent). In an epic (see Epics), a root PR of phase N ≥ 2 has the previous phase's anchor PR as its parent.
 4. **One parent per PR.** A PR that would need two parents is a planning error; the director must restructure.
 5. **Fixes propagate up a stack by merging the parent into the child** (`git merge --no-ff <parent-branch>`), never rebasing.
 6. **Single writer per file** (see §4).
@@ -40,7 +40,11 @@ The director runs `prstk` directly. There is no "clerk" agent; the CLI's terse o
   <owner>-<repo>/
     config.yaml                      # per-repo settings (optional)
     current                          # name of the active initiative (set by init/use)
+    epics/                           # only when the repo has an epic (see Epics)
+      <slug>/
+        EPIC.md  LOG.md              # + HANDOFF.md after `prstk epic handoff --file`, + .lock
     _archive/
+      epics/<slug>-2026-12-20/       # a torn-down epic
       2026-11-01-0900-older.md       # legacy single-file archive (pre-dir teardown; left as is)
       2026-11-03-1415-pokemon-api/   # whole initiative dir, moved here at teardown
         PLAN.md  LOG.md  board.html  # final; LOG ends with the teardown entry
@@ -72,6 +76,7 @@ The director runs `prstk` directly. There is no "clerk" agent; the CLI's terse o
 - Repo key is `<owner>-<repo>` from the `origin` remote URL, not the folder name.
 - Initiative dir name: `YYYY-MM-DD-HHMM-<slug>` (local time), so it sorts chronologically.
 - Worktrees live inside the initiative so teardown removes everything together.
+- `epics/` has no PLAN.md, so it is never listed or resolved as an initiative. An epic's phases are ordinary initiative directories next to it; EPIC.md lists them.
 - At teardown the initiative dir is moved (one `rename`) to `_archive/<initiative>/`, minus `worktrees/`, `.lock` and `.prstk.log`. It stays loadable as an initiative, and each PR's `evidence/` goes with it, so the board still shows the captures. Legacy `_archive/<initiative>.md` files from older versions sit alongside and are never modified.
 
 ---
@@ -85,6 +90,8 @@ The director runs `prstk` directly. There is no "clerk" agent; the CLI's terse o
 | `PLAN.md` hand-written sections | Director | All |
 | `PLAN.md` generated block | `prstk` | All |
 | `LOG.md` | `prstk` (mechanical entries, and the director's decision entries via `prstk log` / `prstk review`) | Reviewer, director |
+| `epics/<slug>/EPIC.md` frontmatter and generated block, `LOG.md`, `HANDOFF.md` | `prstk` | All |
+| `epics/<slug>/EPIC.md` body | Director | All |
 | `prs/*/spec.md` frontmatter | `prstk` (and director at creation via `prstk add`) | All |
 | `prs/*/spec.md` body | Director (`### Round N` items inside `## Review: Director` are written by `prstk review`) | Worker, director |
 | `prs/*/notes.md` | Assigned worker only | Director, downstream workers |
@@ -278,7 +285,7 @@ A file that can't be read or parsed is skipped, with a warning in `.prstk.log` (
 | Status | Set by | Meaning | Holds a worker slot? |
 |---|---|---|---|
 | `planned` | director (`add`) | Exists, not started | no |
-| *ready* | **derived, never stored** | `planned` and parent has passed director review (or no parent, or `early_start` with parent ≥ `in-progress`) | — |
+| *ready* | **derived, never stored** | `planned` and parent has passed director review (or no parent, or `early_start` with parent ≥ `in-progress`). For a root PR of an epic phase N ≥ 2, the anchor PR in phase N-1 is its parent; with no anchor it is never ready | — |
 | `in-progress` | `prstk assign` | Worker building | yes |
 | `blocked` | worker (`prstk status`) | Requires `blocked_reason` | yes |
 | `director-review` | `prstk open` | Draft PR open, director reviewing | yes |
@@ -310,9 +317,156 @@ Workers stay alive until **director review completes** (`prstk ready`). After th
 
 ---
 
+## Epics
+
+An **epic** is work too big to plan as one stack. It is split into **phases**, each a normal initiative (its own PLAN.md, PRs, worktrees, board), planned together up front and built in order. Phase N does not wait for phase N-1 to merge: its root PRs stack on one **anchor** PR in phase N-1, so phase N starts as soon as the anchor has passed director review. Everything an initiative does (statuses, review, propagate, merged, teardown) still works inside a phase; the epic layer adds the links between phases.
+
+An initiative that isn't part of an epic behaves exactly as described in the rest of this document. Every epic rule below applies only to a phase.
+
+### Files
+
+```
+~/.pr-plans/<owner>-<repo>/
+  epics/
+    <slug>/                          # one epic; has no PLAN.md, so it is never mistaken for an initiative
+      EPIC.md                        # frontmatter (prstk) + body (director) + generated phase table
+      LOG.md                         # epic-level log, same format as an initiative's
+      HANDOFF.md                     # only after `prstk epic handoff --file`
+      .lock
+    2026-12-16-0909-<phase-1-slug>/  # phases are ordinary initiative dirs next to epics/
+    2026-12-16-0911-<phase-2-slug>/
+  _archive/
+    epics/<slug>-<YYYY-MM-DD>/       # a torn-down epic (`prstk epic teardown`)
+```
+
+**`EPIC.md`**
+
+```markdown
+---
+epic: checkout-rewrite
+repo: your-org/shop
+base_branch: develop
+created: 2026-12-16T09:09:00-05:00
+max_workers: 2                       # epic-wide worker cap
+phases:
+  - phase: 1
+    initiative: 2026-12-16-0909-cart-model   # dir name under ~/.pr-plans/<repo>/
+    title: "Cart model"
+    stale: false
+    stale_since: 0001-01-01T00:00:00Z
+    stale_reason: ""
+  - phase: 2
+    initiative: 2026-12-16-0911-payment-flow
+    title: "Payment flow"
+    stale: false
+    stale_since: 0001-01-01T00:00:00Z
+    stale_reason: ""
+---
+
+# Checkout Rewrite
+
+## Goal
+## Non-goals
+## Phase split
+## Cross-phase decisions
+
+<!-- prstk:epic:begin -->
+(phase table: phase, initiative, title, anchor, PRs open/merged/total, stale; owned by prstk)
+<!-- prstk:epic:end -->
+```
+
+| File | Writer(s) | Readers |
+|---|---|---|
+| `EPIC.md` frontmatter | `prstk` (`epic init`, `epic phase`, `epic replan`, `epic reviewed`) | All |
+| `EPIC.md` body (`## Goal`, `## Non-goals`, `## Phase split`, `## Cross-phase decisions`) | Director | All |
+| `EPIC.md` generated block | `prstk` (regenerated on every epic mutation and by `epic validate`) | All |
+| `epics/<slug>/LOG.md` | `prstk` (mechanical entries, and the director's `replan`, `feedback` and `note` entries via `prstk epic log` / `epic replan`) | Reviewer, director |
+| `epics/<slug>/HANDOFF.md` | `prstk epic handoff --file` | Resumed director session |
+
+The same single-writer rule applies as everywhere else: the director never types into frontmatter, the generated block or either LOG.md.
+
+A phase's PLAN.md frontmatter gains three keys, written only when the initiative is in an epic (a PLAN.md outside an epic is byte-identical to what it was before epics existed):
+
+```yaml
+epic: checkout-rewrite
+phase: 2
+anchor: "02"        # a PR id in phase 1; empty for phase 1, or until set
+```
+
+`LOG.md` of the epic uses the entry types `epic-init`, `phase`, `anchor`, `replan`, `feedback`, `note`, `reviewed`, `handoff` and `teardown`. A phase's own LOG.md also records `epic` (when the phase joined), `anchor`, `replan`, `reviewed` and, for cross-phase work, `propagate` and `retarget`.
+
+### Anchors
+
+Phase 1 stacks on the epic base like any initiative. For phase N ≥ 2, the **anchor** is one PR in phase N-1, set with `--anchor <id>` on `epic phase` or later with `epic anchor`. Every **root** PR of phase N (a PR with no `parent`) behaves as a child of the anchor, so the usual parent rules apply with the anchor as the parent:
+
+- **Ready.** A phase-N root is *ready* when the anchor has passed director review (§5), or, with `early_start`, once the anchor has started. A root whose anchor is unset or abandoned is never ready.
+- **Branch.** `assign` creates the root's branch from the anchor's branch (fetching it if needed) while the anchor is unmerged, and from the epic base after that. It refuses with `not ready: anchor <phase n-1>/<id> is <status>`, or `not ready: phase <n> has no anchor; prstk epic anchor <epic> <n> <id>`, or `not ready: anchor <phase n-1>/<id> is abandoned; re-anchor phase <n> …`.
+- **PR base.** The root's GitHub PR targets the anchor's branch while the anchor is unmerged, else the epic base (`check` and `evidence` use the same base).
+- **Stack nav and board.** The nav line reads `⏳ merge after #N (phase n-1)` (or `<n-1>/<id>` while the anchor has no PR). The board's awaiting-you cards show the same text.
+- **Propagate.** `propagate <id>` in phase N-1, after its own descendants, also merges the anchor's branch into every started root of phase N when the anchor is `<id>` or one of its descendants that the propagate reached, and on down their subtrees, with the same dirty/conflict handling as within a stack (a conflict sets `fix-pending` with `merge conflict with <phase n-1>/<anchor>: <files>`). It chains on into phase N+1 when phase N's propagation reaches phase N's own anchor. Output for a later phase gets a `phase <n>:` line, and each phase's LOG gets a `propagate` entry.
+- **Merged.** `merged <id>` in phase N-1, when `<id>` is phase N's anchor, retargets each open phase-N root PR to the epic base (`gh pr edit --base`), refreshes their stack nav, and prints `retargeted phase <n>: #a, #b → <base>`. If a retarget fails, the anchor is still recorded merged, the output lists the PRs it couldn't retarget (`⚠ couldn't retarget phase <n>: …`) and the command exits 1; re-running `merged <anchor>` retries. `merged <id>` for a phase-N root whose anchor isn't recorded merged is refused (`anchor <phase n-1>/<id> isn't merged yet (<status>); merge bottom-up`); a root merged on GitHub into the anchor's branch is reported with the same wording as a child merged into its parent's branch.
+- **Teardown guard.** `teardown` of phase N-1 refuses while an open phase-N root still has the anchor's branch as its GitHub base (checked with `gh pr view`), naming the PRs. This catches a failed retarget.
+- **Torn-down phase.** Once phase N-1 is archived its anchor counts as merged: roots are ready, branch from and target the epic base, and nothing crosses phases any more.
+- **Workers.** `spawn-prompt` gives a phase-N root the anchor's notes.md as its "parent notes", labelled as the previous phase's anchor. `show` prints `anchor <phase n-1>/<id> (<status>)`.
+
+`epic anchor <n> <id>` refuses an id that isn't a PR of phase n-1, an abandoned PR, phase 1, and any phase whose root PRs have started (changing the anchor under a started phase would strand its branches). The anchor is a single PR: one parent per PR (§2) applies. If phase N needs the code of two PRs of phase N-1, re-cut phase N-1 so that one PR is built on top of the other and make the later one the anchor.
+
+### Worker cap
+
+The cap is **epic-wide**. For a phase in an epic, "free slots" is `Epic.max_workers` (from EPIC.md, which `epic init` seeds from the repo config, default 2) minus the slot-holding PRs (§5) across **every active phase**; a phase's own `max_workers` isn't used. Torn-down phases count 0. `prstk next`, `assign` and `validate` all use it, and their messages read `(n/m used across epic <slug>)`. `--ignore-conflicts` doesn't bypass it. If the epic or one of its phases can't be loaded, the cap fails closed: `next` offers nothing and `assign` refuses. `assign` in a phase takes the epic lock first, so two phases can't both take the last slot.
+
+`prstk epic next [<epic>]` lists candidates from every active phase, in phase order and then each phase's usual order (§7), prefixed `phase <n> · <initiative> ·`, up to the epic's free slots. Stale phases are skipped with a one-line note. `prstk next` inside a phase still lists only that phase.
+
+### Re-planning and the stale gate
+
+A phase's specs are written before its predecessors finish, so later phases can go stale when an earlier one changes shape. `prstk epic replan --phases 4,5 <message…>` records why and **marks those phases stale**: it appends a `replan` entry to the epic LOG and to each listed phase's own LOG, and sets `stale`, `stale_since` and `stale_reason` (the first line of the message, up to 120 characters) on the phases in EPIC.md. It prints, per phase, the PRs that currently hold a worker slot, with their workers, and the other open PRs. Those workers keep running: the gate blocks new work, it doesn't stop work in flight, so the director messages them. It refuses (and changes nothing) for an empty or invalid `--phases`, an unknown phase, an archived phase, or a phase whose PRs are all merged. Marking an already-stale phase again updates the reason and keeps the original `stale_since`. A phase added after a replan is not stale.
+
+While a phase is stale:
+
+- `prstk next` returns nothing and prints `phase <n> is stale since <time>: <reason>; revise it, then prstk epic reviewed <n>`.
+- `prstk assign` refuses with the same message, for new work and for fix work. Re-running `assign` for a PR already assigned to the same worker stays idempotent.
+- `prstk status` is no way round it: moving a `planned` or `fix-pending` PR to `in-progress` or `fixing` by hand is refused (only `assign` makes those transitions).
+- `prstk validate` in the phase, and `prstk epic validate`, warn `phase <n> is stale since … (<reason>); revise its specs, then prstk epic reviewed <n>`.
+- The gate sits in the plan layer, so `--initiative`, running from inside the phase directory, or a missing EPIC.md all hit it (a missing or unreadable EPIC.md for a phase whose PLAN.md names an epic fails closed with `epic <slug> not found`). A torn-down phase is never gated.
+
+`prstk epic reviewed [<epic>] <n> --note "…"` clears the flag after the director has revised the phase's specs. It needs `--note` (what changed), refuses unless the phase is stale, and refuses while the phase's validation has errors. It logs a `reviewed` entry to the epic and phase LOGs. prstk can't tell whether the specs were really revised; the note and the clean validation are the check.
+
+### Epic handoff point
+
+A third handoff point (§8, `prstk handoff`), for epics only: after the epic plan and **every** phase's specs are written, and before anything is assigned. `prstk epic handoff --file <notes>` writes `epics/<slug>/HANDOFF.md` and a `handoff` entry in the epic LOG, then sets `<repo>/current` to phase 1's initiative. It is allowed only when:
+
+1. every phase's initiative is active (not torn down) and validates with no errors (including the epic's own rules);
+2. every phase has at least one PR, and every phase n ≥ 2 has an anchor;
+3. no PR in any phase has started (status past `planned`, merged included) or has a worker recorded; the `worker` field is checked as well as the status;
+4. EPIC.md `## Goal` and `## Phase split` have text.
+
+There is no override. Every refusal names the failing phases as `phase <n> (<initiative>): …` and ends with one sentence saying when an epic handoff is allowed. Warnings don't refuse; they are listed under `## Warnings` in HANDOFF.md.
+
+HANDOFF.md holds the epic header (slug, repo, base, max workers), the EPIC.md Goal, Non-goals and Cross-phase decisions verbatim, a phase table, the epic LOG since the previous epic handoff, and the director's notes. `prstk epic handoff --print` shows the live state and the saved notes; it takes no lock, writes nothing and has no gate.
+
+The SessionStart hook (`prstk handoff --hook`) chooses what to load. When the current initiative is in an epic and the epic's HANDOFF.md exists and is **newer** than the initiative's own HANDOFF.md (or the initiative has none), it emits the epic handoff after `prstk: resuming epic <slug> (phase <n> current) from the epic handoff`. Otherwise it emits the phase handoff as before, ending with a short `## Epic: <slug>` summary (Goal, Cross-phase decisions, phase table), so a fresh session working in phase 3 still sees the cross-phase decisions. The phase-level handoff gate is unchanged.
+
+### Epic validation
+
+`prstk epic validate [<epic>]` checks the epic, runs each phase's normal validation (output prefixed `phase <n>: `), regenerates the EPIC.md phase table, and exits 1 on any error. The rules are listed in §9.
+
+### Teardown
+
+`prstk epic teardown [<epic>]` refuses while any active phase has a PR that isn't `merged` or `abandoned`, listing them per phase. Otherwise it tears down each still-active phase in phase order with the normal `teardown` (§8), logs `teardown` to the epic LOG, writes the final phase table, and moves `epics/<slug>/` to `_archive/epics/<slug>-<YYYY-MM-DD>/`. It refuses if that path exists. Every step can be re-run: phases already archived are skipped.
+
+### Locking
+
+Lock order is always the epic lock (`epics/<slug>/.lock`) first, then phase locks in ascending phase order, each held while the next is taken. Never take a lower phase's lock while holding a higher one. `assign`, `propagate` and `merged` take the epic lock, then their own phase; `propagate` and `merged` take later phases' locks only when they cross into them. Commands that edit EPIC.md take the epic lock, then a phase's lock for that phase's LOG.
+
+### Board
+
+`prstk board --serve` adds an epic page and groups phases on the index (§10). `GET /e/<repo>/<slug>/` shows the epic's title and base, the epic-wide slots used and max, the `## Goal` paragraph, and one row per phase in order: title, link to the phase board (or an `archived` badge linking to its archive page), the anchor (`stacks on phase n-1 / <id>`, linked to that PR's page, with `#N` once opened), a progress bar of PR counts (merged, awaiting you, director review, in progress, planned) with `merged x/y`, and a **stale** badge with the since-time and reason. `GET /api/e/<repo>/<slug>` is its JSON, and `GET /api/epics` lists the repo's epics for the index (`/api/initiatives` keeps its shape and gains `epic` and `phase` on entries in an epic). The index shows each epic once, with its active phases nested under it. A phase board's header reads `epic <slug> · phase n of m` (linked to the epic page) and `stacks on phase n-1 / <id>` when an anchor is set. The epic page reloads on the existing `/events` stream when EPIC.md, the epic LOG or any of its phases change.
+
+---
+
 ## 7. Scheduling (`prstk next`)
 
-Free slots = `max_workers` − count of PRs in slot-holding statuses.
+Free slots = `max_workers` − count of PRs in slot-holding statuses. In an epic phase the count runs across every active phase of the epic and the cap is the epic's `max_workers` (see Epics); `prstk epic next` lists candidates across phases.
 
 Candidate order:
 1. `fix-pending` PRs (they unblock the reviewer's merges)
@@ -361,11 +515,24 @@ To dogfood a dev build of prstk for one initiative, the human builds it once (`g
 | `prstk init <slug> [--base <branch>]` | Creates initiative dir, PLAN.md skeleton, LOG.md; sets `current`. Base defaults to `config.default_base`, then `develop`. Fails if base branch doesn't exist on the remote. Refreshes `~/.pr-plans/prices.json` (best effort: a failure warns and keeps the old file; see "Token prices"). |
 | `prstk prices [--refresh] [--json]` | The effective token price table, $ per million tokens, with each entry's source (`built-in`, `fetched`, `prices.yaml`, `config.yaml`) and when the list was fetched. `--refresh` fetches first and fails on an error (the old file is kept). Read-only otherwise; works outside an initiative. |
 | `prstk use <initiative>` | Sets `current`. |
+| `prstk epic init <slug> [--base <branch>]` | Creates `epics/<slug>/` with EPIC.md (empty sections, `max_workers` from the repo config, default 2) and LOG.md. Base defaults like `prstk init`. Idempotent on the slug. Doesn't change `current`. |
+| `prstk epic phase [<epic>] <n> <slug> --title "…" [--anchor <id>]` | Creates phase n's initiative exactly as `prstk init` would (same base as the epic), writes `epic`, `phase` and `anchor` into its PLAN.md and adds it to EPIC.md. Phases are numbered 1..N with no gaps or duplicates (re-running the same number and slug is a no-op; an existing plain initiative with that slug and base is adopted). Changes `current` only when none was set. |
+| `prstk epic anchor [<epic>] <n> <id>` | Sets phase n's anchor (n ≥ 2). Refuses an id that isn't a PR of phase n-1, an abandoned PR, and a phase whose root PRs have started. |
+| `prstk epic show [<epic>] [--json]`, `prstk epic ls [--json]` | The epic's frontmatter and, per phase, initiative, anchor, PR counts by status and stale flag and reason; and the repo's epics, one line each. |
+| `prstk epic validate [<epic>] [--json]` | Epic rules (§9) plus each phase's own validation, issues prefixed `phase <n>: `. Regenerates the EPIC.md phase table. Exits 1 on any error. |
+| `prstk epic next [<epic>] [--json]` | Candidates from every active phase (phase order, then §7's order), up to the epic's free slots, each line prefixed `phase <n> · <initiative> ·`; stale phases are skipped with a note. |
+| `prstk epic replan --phases <n,…> <message…> [--file <path>] [--epic <slug>]` | Logs a `replan` entry to the epic LOG and each listed phase's LOG, marks those phases stale and prints the PRs in them that hold a worker slot or are open. See Epics. |
+| `prstk epic reviewed [<epic>] <n> --note "…"` | Clears phase n's stale flag after its specs were revised; logs `reviewed` to the epic and phase LOGs. Refuses without `--note`, unless the phase is stale, and while the phase's validation has errors. |
+| `prstk epic log <replan\|feedback\|note> <message…> [--file <path>] [--epic <slug>]` | Appends a timestamped `director` entry to the epic LOG.md. |
+| `prstk epic handoff [<epic>] [--file <notes>] [--print]` | The epic handoff point (see Epics): writes `epics/<slug>/HANDOFF.md` and an epic `handoff` LOG entry, then sets `current` to phase 1's initiative. `--print` is read-only. |
+| `prstk epic teardown [<epic>]` | Refuses while any active phase has a PR that isn't merged or abandoned; otherwise tears down each phase in order and archives the epic to `_archive/epics/<slug>-<date>/`. |
+
+Where `<epic>` is optional it is resolved from: the argument, a cwd inside `epics/<slug>/`, the current initiative's epic, then the repo's only epic. `epic replan` and `epic log` take the epic as `--epic <slug>` instead, because their message is free text.
 | `prstk add <id> <slug> --title "…" [--parent <id>] [--model opus] [--conflicts-with <id,…>] [--early-start] [--evidence screenshots\|video]` | Creates `prs/<id>-<slug>/spec.md` (frontmatter + empty body sections) and empty `notes.md`. Sets `branch`. Adds symmetric `conflicts_with`. `--early-start` sets `early_start`, allowing the PR to be scheduled before its parent passes director review. `--evidence` sets the spec's `evidence` level and seeds an `## Evidence` section (a placeholder, so `validate` warns until it's filled in); on an existing PR it only sets the level. |
 | `prstk validate` | Runs §9 checks, regenerates PLAN.md block + `board.html`. |
 | `prstk next` | §7. |
 | `prstk show <id>` | Prints frontmatter + paths (spec, notes, worktree). For an evidence PR also `evidence  <level> (<n> before / <m> after)` and `evidence_dir`. `--json` always carries `evidence` and `evidence_dir`. |
-| `prstk assign <id> --worker <name> [--ignore-conflicts]` | Requires PR to be *ready* or `fix-pending` and a free slot. If no worktree: creates branch from parent branch (or base) and `git worktree add worktrees/<id>`, runs `config.setup`. Sets the branch's upstream to `origin/<branch>` (config only, so a worker's plain `git push` works before the remote branch exists). Sets status `in-progress` (or `fixing` from `fix-pending`), sets `worker`. Refuses while a `conflicts_with` PR is active unless `--ignore-conflicts`. |
+| `prstk assign <id> --worker <name> [--ignore-conflicts]` | Requires PR to be *ready* or `fix-pending` and a free slot. If no worktree: creates branch from parent branch (or base) and `git worktree add worktrees/<id>`, runs `config.setup`. Sets the branch's upstream to `origin/<branch>` (config only, so a worker's plain `git push` works before the remote branch exists). Sets status `in-progress` (or `fixing` from `fix-pending`), sets `worker`. Refuses while a `conflicts_with` PR is active unless `--ignore-conflicts`. In an epic phase it also refuses while the phase is stale, branches a phase-N root from its anchor's branch, and counts slots across the epic (see Epics). |
 | `prstk spawn-prompt <id> [--worker <name>]` | Prints (read-only, changes no state) the prompt for spawning the PR's worker: teammate name (`--worker`, default the assigned `worker`; errors if neither), agent type `prstk-worker`, model, and the absolute paths of the worktree, spec, notes and the parent's notes, plus branch, PR base and PR number. Adds a paragraph for a fix worker: a merge-conflict fix (`fixing`/`fix-pending` with a `merge conflict` reason), a fix for the reviewer's feedback, or addressing the newest director round (`changes-requested`); and the audit-evidence instructions for an evidence PR. When `PRSTK_BIN` is set in the caller's environment, adds a line telling the worker to run that binary for every prstk command. |
 | `prstk check <id> [--cmd "…"]…` | Verifies a PR the way the director would, changing no plan state and pushing nothing. Needs the branch to exist locally. In a **throwaway** detached worktree (never the worker's own, removed afterwards) it merges the PR's latest base (`origin/<base>` after a fetch, or the parent's branch) with `--no-ff`; a conflict aborts the merge, lists the files and fails. It then runs `config.setup` and each check command (`--cmd`, repeatable, replaces `config.yaml` `check:`; see §4 for the Go defaults), printing `✓`/`✗` with timing and the last 40 lines of a failing command. Warns when the worker's worktree has uncommitted changes (only committed work is checked). Exits 1 if the merge, setup, or any check fails. |
 | `prstk feedback <id> (--from-gh [--author <login>] \| --file <path>)` | Records the human reviewer's feedback **verbatim** under `## Review: <reviewer>` in the spec (§4 `reviewer`) and appends a `feedback` LOG entry. Exactly one of `--from-gh` or `--file` (`--author` only with `--from-gh`). `--file` records chat feedback, stamped `· chat`; an empty file is refused. `--from-gh` needs `pr_number > 0` and imports the PR's reviews, comments and inline comments (with `file:line`) as block quotes with markers, so re-running imports only what is new; it skips prstk's own director reviews, empty comment-only review containers, and, with `--author`, other authors. Prints `no new feedback` when nothing is new. Does not change status; it hints `prstk status <id> fix-pending`. |
@@ -378,13 +545,13 @@ To dogfood a dev build of prstk for one initiative, the human builds it once (`g
 | `prstk evidence ls <id> [--json]` | Prints `evidence: <level>`, `script: <name>`, then per step `before: <file> after: <file> [@sha, current\|stale]`. `--json` prints the level plus the manifest. |
 | `prstk review <id> --file <path> --verdict approved\|approved-with-nits\|changes-requested [--summary "…"] [--no-post]` | If the PR is open (`pr_number > 0`) and not `--no-post`, posts the file as a comment review (`gh pr review --comment -R <repo>`, falling back to `gh pr comment`). Then appends `### Round N (date): <verdict>` (`approved`, `approved with nits` or `changes requested`) to `## Review: Director` (suffixed ` (before PR opened)` when there's no PR) and a `review` LOG entry. Takes the lock for the writes; if both gh paths fail, writes nothing and exits 1. Does not change status. |
 | `prstk log <review\|feedback\|replan> [message…] [--file <path>]` | Appends a timestamped `director` entry to LOG.md. The message is the args or a (multi-line) file, not both. |
-| `prstk propagate <id>` | For each descendant in parent-first order: requires clean worktree, runs `git merge --no-ff <parent-branch>` in the child's worktree. Clean merge → push. Conflict → `git merge --abort`, set child `fix-pending` with reason listing conflicted files, skip that child's subtree, continue with others. Prints summary. |
-| `prstk merged <id>` | Verifies via `gh pr view --json state,mergedAt`. Sets `merged`. For each child: `gh pr edit <child> --base <base_branch>`. Updates stack nav. Removes the merged PR's worktree (refuses if dirty). |
+| `prstk propagate <id>` | For each descendant in parent-first order: requires clean worktree, runs `git merge --no-ff <parent-branch>` in the child's worktree. Clean merge → push. Conflict → `git merge --abort`, set child `fix-pending` with reason listing conflicted files, skip that child's subtree, continue with others. Prints summary. If it reaches the anchor of the next phase of an epic, it continues into that phase's roots (see Epics). |
+| `prstk merged <id>` | Verifies via `gh pr view --json state,mergedAt`. Sets `merged`. For each child: `gh pr edit <child> --base <base_branch>`. Updates stack nav. Removes the merged PR's worktree (refuses if dirty). For an epic's anchor it also retargets the next phase's roots (see Epics); a root of phase N ≥ 2 can't be recorded merged before its anchor. |
 | `prstk board [--serve] [--port 7777]` | Without `--serve`: writes `board.html`. With `--serve`: live board (§10). |
 | `prstk setup [--link <checkout>] [--force] [--agents-dir <dir>]` | Works from any directory; needs no initiative. **Agents:** writes `prstk-director.md` and `prstk-worker.md` (embedded in the binary, §11) into `--agents-dir` (default `~/.claude/agents`, created, 0644), with one marker comment (`<!-- installed by prstk setup: … -->`) right after the frontmatter. Missing → `wrote`; a regular file carrying the marker → overwritten (`up to date` if identical, else `updated`); an unmarked regular file or a symlink → refused, naming the file and why, unless `--force`. `--link <checkout>` creates absolute symlinks to `<checkout>/agents/prstk-*.md` instead (they must exist; a link to the same target is `up to date`; anything else needs `--force`). **Config:** inside a git repo with an `origin`, creates `~/.pr-plans/<repo-key>/config.yaml` if missing (`default_base` from `refs/remotes/origin/HEAD`, else `main` with a note; `max_workers: 2`; `reviewer` from `git config user.name`'s first word; `setup`, `check`, `evidence_publish` commented out). An existing `config.yaml` is never touched, even with `--force`; outside a repo the step is skipped (not an error). **Clear hook:** inside a git repo, merges a `SessionStart` hook (matcher `clear`, command `"${PRSTK_BIN:-prstk}" handoff --hook`) into the main checkout's `.claude/settings.json`, creating `.claude/` and the file if missing. Every other key and hook is preserved (existing keys are re-sorted alphabetically, so the first setup can produce a noisy diff in a committed file); it writes atomically with 2-space indent and a trailing newline. If any `SessionStart` hook command in that file already contains `handoff --hook` the file is left alone (`✓ clear hook  already in <path>`), so re-running never duplicates it; otherwise `✓ clear hook  added to <path> (commit it so it's reviewable)`. A hook already in the user's settings doesn't stop the project one being added. A `settings.json` that isn't valid JSON (or has `hooks`/`SessionStart` of the wrong type) is never overwritten: setup prints `✗ clear hook  <path> is not valid JSON; fix it or add the hook by hand` with the snippet and counts it as a problem (exit 1). Outside a repo the step is skipped. `${PRSTK_BIN:-prstk}` is expanded by the shell when the hook fires, so a dev binary runs when `PRSTK_BIN` is set. **Warnings only:** agent teams not enabled (never edits `settings.json`), an active initiative whose running agents keep their loaded definitions. Ends with the reminder to run `claude --add-dir ~/.pr-plans` in a fresh session. Exit 1 only if an agent file was refused or a write failed. |
 | `prstk doctor` | Checks `git`, `gh` installed; `gh auth status`; base branch exists on remote; agent-teams flag set in env or `~/.claude/settings.json`. One `agents` line per installed definition in `~/.claude/agents`: missing fails (`run prstk setup`); a marked copy equal to the embedded one passes; a differing marked copy, or an unmarked regular file, only warns; a symlink passes as `linked to <target>` plus a warning if the target's content differs from the embedded copy. Always prints `playwright` (`npx` on PATH, and the pinned Chromium revision in Playwright's browser cache, with the install command if absent) and `vhs` lines; a missing capture tool warns and never fails doctor. A `gh attach` line checks that `gh pr comment` has `--attach`: `✓ gh attach      pr comment --attach available`; when it doesn't, it fails (`gh has no --attach; upgrade to gh 2.107.0 or later to publish evidence`) if a live PR of the current initiative has an evidence level and `evidence_publish` isn't false, and otherwise only warns. `prstk`: the binary on PATH, or `PRSTK_BIN=<path>` (fails if `PRSTK_BIN` is set but relative, missing or not executable). Last line: `clear hook` (warning only, never fails doctor): `✓ clear hook  <path>` when the project's `.claude/settings.json` or `.claude/settings.local.json`, or `~/.claude/settings.json`, has a `SessionStart` hook whose command contains `handoff --hook`, else `⚠ clear hook  not installed; run prstk setup`. |
-| `prstk handoff [--file <path>] \| --print \| --hook` | The handoff to a fresh director session, so a long planning conversation isn't re-read on every later call. **Write** (default): applies the gate and writes `<initiative>/HANDOFF.md` atomically (a state summary: PRs with status, worker and verdict; what waits on the human; what `next` lists; the `## Director notes` copied verbatim from `--file`; the files to read first) and appends a `handoff` LOG entry. The gate refuses while any open PR has a worker recorded or a slot-holding status, when every PR is merged or abandoned, or at any time other than the two allowed points: **planning** (no PR started, validation clean) and **waiting** (every open PR is `awaiting-you`, `prstk next` lists nothing, and a `ready` LOG entry follows the latest `handoff` entry, i.e. right before the human's merges). There is deliberately no flag, environment variable or config key to bypass the gate: a bypass would let the director hand off mid-wave and lose live workers' context; the only way to a handoff is to reach a point. **`--print`:** read-only (no lock, no write, no LOG entry, no gate): the live state, the saved director notes and a staleness line. **`--hook`:** the `SessionStart` hook entry point (installed by `prstk setup`, matcher `clear`): reads the hook JSON on stdin, records `session_id` in PLAN.md `sessions`, and prints `prstk: resuming initiative <name> from a handoff` plus the `--print` view, which Claude Code adds to the new session's context. It always exits 0 and prints nothing outside an initiative or in a worker session. The human types `/clear` (the director can't); see the director definition's `## Handing off`. |
-| `prstk teardown` | Refuses unless every PR is `merged` or `abandoned` and every worktree is clean. Also refuses if `_archive/<initiative>` already exists (dir or file). Appends the teardown LOG entry, regenerates PLAN.md and board.html, removes the worktrees, deletes `.lock`, `.prstk.log` and the empty `worktrees/`, then moves the initiative dir to `_archive/<initiative>/` with a single rename and clears `current`. If any step fails the initiative stays where it was, and re-running teardown completes it. |
+| `prstk handoff [--file <path>] \| --print \| --hook` | The handoff to a fresh director session, so a long planning conversation isn't re-read on every later call. **Write** (default): applies the gate and writes `<initiative>/HANDOFF.md` atomically (a state summary: PRs with status, worker and verdict; what waits on the human; what `next` lists; the `## Director notes` copied verbatim from `--file`; the files to read first) and appends a `handoff` LOG entry. The gate refuses while any open PR has a worker recorded or a slot-holding status, when every PR is merged or abandoned, or at any time other than the two allowed points (an epic has a third, `prstk epic handoff`; see Epics): **planning** (no PR started, validation clean) and **waiting** (every open PR is `awaiting-you`, `prstk next` lists nothing, and a `ready` LOG entry follows the latest `handoff` entry, i.e. right before the human's merges). There is deliberately no flag, environment variable or config key to bypass the gate: a bypass would let the director hand off mid-wave and lose live workers' context; the only way to a handoff is to reach a point. **`--print`:** read-only (no lock, no write, no LOG entry, no gate): the live state, the saved director notes and a staleness line. **`--hook`:** the `SessionStart` hook entry point (installed by `prstk setup`, matcher `clear`): reads the hook JSON on stdin, records `session_id` in PLAN.md `sessions`, and prints `prstk: resuming initiative <name> from a handoff` plus the `--print` view, which Claude Code adds to the new session's context. It always exits 0 and prints nothing outside an initiative or in a worker session. The human types `/clear` (the director can't); see the director definition's `## Handing off`. In an epic phase, `--hook` may load the epic handoff instead, and the phase view ends with an epic summary (see Epics). |
+| `prstk teardown` | Refuses unless every PR is `merged` or `abandoned` and every worktree is clean. Also refuses if `_archive/<initiative>` already exists (dir or file). Appends the teardown LOG entry, regenerates PLAN.md and board.html, removes the worktrees, deletes `.lock`, `.prstk.log` and the empty `worktrees/`, then moves the initiative dir to `_archive/<initiative>/` with a single rename and clears `current`. If any step fails the initiative stays where it was, and re-running teardown completes it. For a phase whose anchor has a next phase, it also refuses while an open root PR of that phase still has the anchor's branch as its GitHub base. |
 
 ### Stack nav block (in every PR body)
 
@@ -442,6 +609,17 @@ Errors:
 - Slot-holding PR count > `max_workers`
 - Status ≥ `director-review` with `pr_number` unset
 - Missing `spec.md` or `notes.md`
+- In an epic phase, the slot cap is the epic's, counted across its active phases
+
+Epic rules (`prstk epic validate`; the anchor rules also run inside a phase's `prstk validate`). Errors:
+- Phases not contiguous from 1
+- A phase's initiative exists neither as an active initiative nor under `_archive/`
+- A phase's PLAN.md `epic` or `phase` doesn't match EPIC.md
+- A phase n ≥ 2 has an anchor that isn't a PR of phase n-1, or is abandoned
+- A phase n ≥ 2 has no anchor but one of its PRs has started
+- A phase's PLAN.md names an epic whose EPIC.md is missing or doesn't list it (scheduling and `assign` also fail closed)
+
+Epic warnings: a phase n ≥ 2 with no anchor yet (nothing started); a phase that is stale (`phase <n> is stale since … (<reason>); revise its specs, then prstk epic reviewed <n>`).
 
 Warnings:
 - Status unchanged for > 2h in a slot-holding status
@@ -497,6 +675,10 @@ Read-only, live-updating over the same SSE stream (a page re-fetches when an eve
 - **Log page:** every LOG.md entry, filterable by type and PR (`?type=review&pr=03`, plus `order=newest`). An entry starts at a `## <yyyy-mm-dd hh:mm> · <type> · <by>` line. It mentions a PR when the PR's id appears as a whole token (`03` matches in "on 03." but not in `103`, `2026-11-03`, `v-03` or `03-slug`).
 - **Path parameters:** `{repo}` and `{name}` must be safe directory names and load as an initiative; `{id}` must equal the id of one of its loaded PRs. Anything else is a 404. Files are read only through paths of the loaded initiative.
 - **Untrusted markdown:** specs, notes and log entries are rendered in the browser only through `DOMPurify.sanitize(marked.parse(...))` (pinned versions from cdn.jsdelivr.net, with SRI). Every other field is inserted as text, never as HTML.
+
+### Epics
+
+The index lists each epic once, with its phase count, merged/total and epic-wide slots, and nests its active phases under it. `GET /e/<repo>/<slug>/` is the epic page, with JSON at `/api/e/<repo>/<slug>` and the epic list at `/api/epics`. A phase board's header links back to its epic page. Details are under Epics.
 
 ### Archived initiatives
 
