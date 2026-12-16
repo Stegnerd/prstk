@@ -144,6 +144,13 @@ type PlanMeta struct {
 	// Sessions are the director's Claude Code session ids, recorded as
 	// mutating commands run (for token usage).
 	Sessions []string `yaml:"sessions"`
+	// Epic, Phase and Anchor link a phase initiative to its epic: the epic
+	// slug, the phase number (1..N) and the anchor PR id in phase n-1 (""
+	// for phase 1 or until set). Written only when Epic is set, so a PLAN.md
+	// outside an epic is unchanged.
+	Epic   string `yaml:"epic"`
+	Phase  int    `yaml:"phase"`
+	Anchor string `yaml:"anchor"`
 }
 
 func (m PlanMeta) node() *yaml.Node {
@@ -154,6 +161,11 @@ func (m PlanMeta) node() *yaml.Node {
 		add("created", scalar(m.Created.Truncate(time.Second))).
 		add("max_workers", scalar(m.MaxWorkers)).
 		add("repo_path", scalar(m.RepoPath))
+	if m.Epic != "" {
+		b.add("epic", scalar(m.Epic)).
+			add("phase", scalar(m.Phase)).
+			add("anchor", quoted(m.Anchor))
+	}
 	if len(m.Sessions) > 0 {
 		b.add("sessions", quotedList(m.Sessions))
 	}
@@ -173,6 +185,11 @@ type Initiative struct {
 	LoadErrors []string
 
 	planDoc *Doc
+
+	// epic is the loaded EPIC.md (see Epic), cached after the first call.
+	epic       *Epic
+	epicErr    error
+	epicLoaded bool
 }
 
 func (in *Initiative) PlanPath() string    { return filepath.Join(in.Dir, "PLAN.md") }

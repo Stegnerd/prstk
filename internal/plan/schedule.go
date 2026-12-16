@@ -96,6 +96,11 @@ func (in *Initiative) Next() (cands []Candidate, free int) {
 	if free <= 0 {
 		return nil, max(free, 0)
 	}
+	// A stale phase (or one whose epic is missing) offers nothing; see
+	// PhaseGate.
+	if in.PhaseGate() != nil {
+		return nil, free
+	}
 	active := map[string]bool{}
 	for _, p := range in.PRs {
 		if p.Status.HoldsSlot() {
