@@ -665,7 +665,9 @@ func cmdEpicValidate(a *App, arg string) error {
 				i.Msg = fmt.Sprintf("%s: %s", i.PR, i.Msg)
 				i.PR = ""
 			}
-			i.Msg = fmt.Sprintf("phase %d: %s", p.Phase, i.Msg)
+			if !strings.HasPrefix(i.Msg, fmt.Sprintf("phase %d ", p.Phase)) {
+				i.Msg = fmt.Sprintf("phase %d: %s", p.Phase, i.Msg)
+			}
 			if !seen[i.String()] {
 				seen[i.String()] = true
 				issues = append(issues, i)

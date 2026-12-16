@@ -538,7 +538,8 @@ func (in *Initiative) epicIssues() []Issue {
 	} else if p.Phase != in.Meta.Phase {
 		out = append(out, Issue{Error: true, Msg: fmt.Sprintf("PLAN.md phase is %d, epic %s lists it as phase %d", in.Meta.Phase, e.Slug, p.Phase)})
 	}
-	return append(out, in.anchorIssues()...)
+	out = append(out, in.anchorIssues()...)
+	return append(out, in.staleIssues()...)
 }
 
 // anchorIssues: phase n ≥ 2 needs an anchor (a warning while unset, an error
