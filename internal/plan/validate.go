@@ -117,8 +117,12 @@ func (in *Initiative) Validate(now time.Time) []Issue {
 		}
 	}
 	out = append(out, in.epicIssues()...)
-	if n := in.SlotsUsed(); n > in.MaxWorkers() {
-		e("", "%d PRs hold worker slots, max_workers is %d", n, in.MaxWorkers())
+	if !in.InEpic() {
+		if n := in.SlotsUsed(); n > in.MaxWorkers() {
+			e("", "%d PRs hold worker slots, max_workers is %d", n, in.MaxWorkers())
+		}
+	} else if n, m, err := in.EpicSlots(); err == nil && n > m {
+		e("", "%d PRs hold worker slots across epic %s, max_workers is %d", n, in.Meta.Epic, m)
 	}
 	return out
 }

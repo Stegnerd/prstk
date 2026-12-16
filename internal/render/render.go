@@ -150,7 +150,7 @@ func PlanBlock(in *plan.Initiative, now time.Time) string {
 			indent, p.ID, esc(p.Title), parent, esc(st), plan.Ago(now, p.StatusSince), p.Worker, gh, p.Model)
 	}
 	cands, free := in.Next()
-	fmt.Fprintf(&b, "\nSlots: %d/%d used", in.SlotsUsed(), in.MaxWorkers())
+	fmt.Fprintf(&b, "\nSlots: %s", in.SlotsText())
 	if free > 0 && len(cands) > 0 {
 		var ids []string
 		for _, c := range cands {
@@ -203,10 +203,21 @@ func StackNav(in *plan.Initiative, thisID string) string {
 // MergeAfter names what must merge before p can: its parent's PR ("#102"),
 // or the parent's id when it has no PR yet. It is "" when p is merged or
 // abandoned, or its parent is merged or missing. Merging p first would land
-// it in the parent's branch instead of the base branch.
+// it in the parent's branch instead of the base branch. For a root of phase
+// n ≥ 2 it names the live anchor in phase n-1: "#102 (phase 1)", or "1/03"
+// with no PR yet.
 func MergeAfter(in *plan.Initiative, p *plan.Spec) string {
 	if p.Status == plan.Merged || p.Status == plan.Abandoned {
 		return ""
+	}
+	if ra := in.AnchorOf(p); ra != nil {
+		switch {
+		case !ra.Live():
+			return ""
+		case ra.Spec.PRNumber > 0:
+			return fmt.Sprintf("#%d (phase %d)", ra.Spec.PRNumber, ra.Phase)
+		}
+		return ra.Ref()
 	}
 	par := in.PR(p.Parent)
 	if par == nil || par.Status == plan.Merged || par.Status == plan.Abandoned {

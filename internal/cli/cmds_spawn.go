@@ -39,6 +39,8 @@ func cmdSpawnPrompt(a *App, id, worker string) error {
 	fmt.Fprintf(&b, "Notes: %s\n", p.NotesPath())
 	if par := in.PR(p.Parent); par != nil {
 		fmt.Fprintf(&b, "Parent notes: %s (PR %s, %s)\n", par.NotesPath(), par.ID, par.Status)
+	} else if ra := in.AnchorOf(p); ra != nil && ra.Spec != nil && !(ra.Prev != nil && ra.Prev.Archived()) {
+		fmt.Fprintf(&b, "Parent notes: %s (previous phase's anchor: PR %s of phase %d, %s)\n", ra.Spec.NotesPath(), ra.Spec.ID, ra.Phase, ra.Spec.Status)
 	}
 	if p.PRNumber > 0 {
 		fmt.Fprintf(&b, "GitHub PR: #%d\n", p.PRNumber)
