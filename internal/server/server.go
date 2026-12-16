@@ -81,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/i/{repo}/{name}/log", s.apiLog)
 	s.registerEvidence(mux, "/i", s.lookup)
 	s.registerArchive(mux)
+	s.registerEpic(mux)
 	mux.HandleFunc("GET /events", s.events)
 	return mux
 }
@@ -149,17 +150,25 @@ func safeName(n string) bool {
 	return n != "" && n != "." && n != ".." && !strings.HasPrefix(n, "_") && !strings.HasPrefix(n, ".") && !strings.ContainsAny(n, `/\`)
 }
 
-// initiatives lists active initiative dirs as "<repoKey>/<name>".
-func (s *Server) initiatives() []string {
+// repoDirs lists the repo dirs under the plans home.
+func (s *Server) repoDirs() []string {
 	var out []string
 	repos, _ := os.ReadDir(s.Home)
 	for _, r := range repos {
-		if !r.IsDir() || !safeName(r.Name()) {
-			continue
+		if r.IsDir() && safeName(r.Name()) {
+			out = append(out, r.Name())
 		}
-		names, _ := plan.ListInitiatives(filepath.Join(s.Home, r.Name()))
+	}
+	return out
+}
+
+// initiatives lists active initiative dirs as "<repoKey>/<name>".
+func (s *Server) initiatives() []string {
+	var out []string
+	for _, repo := range s.repoDirs() {
+		names, _ := plan.ListInitiatives(filepath.Join(s.Home, repo))
 		for _, n := range names {
-			out = append(out, r.Name()+"/"+n)
+			out = append(out, repo+"/"+n)
 		}
 	}
 	sort.Strings(out)
@@ -175,17 +184,32 @@ type indexEntry struct {
 	PRs        int    `json:"prs"`
 	Slots      int    `json:"slots"`
 	MaxWorkers int    `json:"max_workers"`
+	// Epic and Phase are set for a phase of an epic. Slots and MaxWorkers are
+	// then the epic-wide count and cap when EPIC.md loads.
+	Epic  string `json:"epic,omitempty"`
+	Phase int    `json:"phase,omitempty"`
 }
 
 func (s *Server) apiIndex(w http.ResponseWriter, r *http.Request) {
 	list := []indexEntry{}
+	epicSlot := map[string]int{} // epic slots by "<repoKey>/<slug>"
 	for _, k := range s.initiatives() {
 		in, err := plan.LoadInitiative(filepath.Join(s.Home, k))
 		if err != nil {
 			continue
 		}
-		list = append(list, indexEntry{Key: k, Initiative: in.Meta.Initiative, Repo: in.Meta.Repo, RepoKey: in.RepoKey, Dir: in.Name,
-			PRs: len(in.PRs), Slots: in.SlotsUsed(), MaxWorkers: in.MaxWorkers()})
+		en := indexEntry{Key: k, Initiative: in.Meta.Initiative, Repo: in.Meta.Repo, RepoKey: in.RepoKey, Dir: in.Name,
+			PRs: len(in.PRs), Slots: in.SlotsUsed(), MaxWorkers: in.MaxWorkers(), Epic: in.Meta.Epic, Phase: in.Meta.Phase}
+		if e, err := in.Epic(); err == nil {
+			ek := in.RepoKey + "/" + e.Slug
+			n, ok := epicSlot[ek]
+			if !ok {
+				n = epicSlots(e)
+				epicSlot[ek] = n
+			}
+			en.Slots, en.MaxWorkers = n, e.MaxWorkers()
+		}
+		list = append(list, en)
 	}
 	writeJSON(w, list)
 }
@@ -275,14 +299,23 @@ func (s *Server) broadcast(key string) {
 
 // ---- change detection: poll mtimes (no fsnotify; editors save via rename) ----
 
+// signature fingerprints what a board page shows. Keys are initiative keys
+// ("<repoKey>/<dir>") or, with an "e/" prefix, epic keys ("e/<repoKey>/<slug>").
 func (s *Server) signature(key string) string {
-	dir := filepath.Join(s.Home, key)
 	var b strings.Builder
 	add := func(p string) {
 		if fi, err := os.Stat(p); err == nil {
 			fmt.Fprintf(&b, "%s:%d:%d;", p, fi.ModTime().UnixNano(), fi.Size())
 		}
 	}
+	if k, ok := strings.CutPrefix(key, "e/"); ok {
+		repo, slug, _ := strings.Cut(k, "/")
+		dir := filepath.Join(plan.EpicsDir(filepath.Join(s.Home, repo)), slug)
+		add(filepath.Join(dir, "EPIC.md"))
+		add(filepath.Join(dir, "LOG.md"))
+		return b.String()
+	}
+	dir := filepath.Join(s.Home, key)
 	add(filepath.Join(dir, "PLAN.md"))
 	add(filepath.Join(dir, "LOG.md"))
 	// usage.json is refreshed by prstk commands, so its change pushes the
@@ -308,6 +341,11 @@ func (s *Server) watch(ctx context.Context) {
 	first := true
 	for {
 		list := s.initiatives()
+		// Epic keys ride the same maps; a phase's own change broadcasts its
+		// initiative key, which the epic page also listens for.
+		for _, k := range s.epics() {
+			list = append(list, "e/"+k)
+		}
 		cur := map[string]string{}
 		for _, k := range list {
 			cur[k] = s.signature(k)

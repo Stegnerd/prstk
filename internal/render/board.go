@@ -29,6 +29,8 @@ type Board struct {
 	Mermaid    string       `json:"mermaid"`
 	Issues     []plan.Issue `json:"issues"`
 	Next       []string     `json:"next"`
+	// Epic is nil for an initiative outside an epic.
+	Epic *BoardEpic `json:"epic,omitempty"`
 	// Usage is nil without a usable usage.json (or before anything is counted).
 	Usage *BoardUsage `json:"usage,omitempty"`
 }
@@ -116,6 +118,7 @@ func BuildBoard(in *plan.Initiative, now time.Time) Board {
 	if b.Issues == nil {
 		b.Issues = []plan.Issue{}
 	}
+	b.Epic = buildBoardEpic(in)
 	rep := loadUsage(in)
 	b.Usage = buildBoardUsage(rep)
 	for _, p := range in.PRs {
