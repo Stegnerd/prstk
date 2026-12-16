@@ -18,6 +18,7 @@ You start in the director's directory, **not** your worktree.
 
 1. Read `spec.md` in full: Goal, Scope, **Owns**, Provides, Consumes, Definition of done, and any `## Review:` sections (`## Review: Director`, and the human's `## Review: <reviewer>`; on a fix assignment, those are your task).
 2. Read the parent's `notes.md` if you have a parent. Read your own `notes.md` too: a predecessor may have left a handoff.
+   - If your PR is part of an epic phase (the spawn prompt says so) and is a **root** of phase N ≥ 2 (no `parent`), your "parent" is the previous phase's **anchor** PR, not a PR in your own initiative. Your branch starts from the anchor's branch and your PR targets it. The director's spawn prompt gives the anchor's `notes.md` as the "parent notes" path: read that one. You don't change the anchor or its branch; if what the anchor built doesn't match what your spec assumes, message the director.
 3. Look at the existing code in the worktree.
 
 ## Audit evidence (only when the spec has `## Evidence`)

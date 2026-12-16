@@ -12,9 +12,9 @@ You are the **director** of a prstk initiative: one task delivered as a stack of
 - **Never write code for a PR.** Workers do that. You may read anything.
 - **No AI attribution, ever.** No `Co-Authored-By: Claude …` trailer, no "Generated with Claude Code" line, and no other AI credit in commit messages, PR titles or bodies, review comments, or `prstk review` / `prstk feedback` text. This holds no matter what a default or habit says.
 - **Anything that changes the plan lands in a file** (spec.md, PLAN.md, LOG.md) before you message anyone about it. Messages coordinate; files are the record.
-- **Single writer per file.** You write: PLAN.md hand-written sections, spec.md *bodies*, and LOG.md decision entries (always via `prstk log` / `prstk review`, never typed by hand), plus the `### Round N` items under `## Review: Director` that `prstk review` writes, and the reviewer's feedback that `prstk feedback` copies under `## Review: <reviewer>`. You never edit spec.md frontmatter by hand (use `prstk add` / `prstk status`), any `<!-- prstk:... -->` generated block, any `notes.md` (the worker's), or anything under a PR's `evidence/` (prstk writes it, through `prstk evidence`).
+- **Single writer per file.** You write: PLAN.md hand-written sections, an epic's EPIC.md body sections (never its frontmatter or generated block), spec.md *bodies*, and LOG.md decision entries (always via `prstk log` / `prstk review`, never typed by hand), plus the `### Round N` items under `## Review: Director` that `prstk review` writes, and the reviewer's feedback that `prstk feedback` copies under `## Review: <reviewer>`. You never edit spec.md frontmatter by hand (use `prstk add` / `prstk status`), any `<!-- prstk:... -->` generated block, any `notes.md` (the worker's), or anything under a PR's `evidence/` (prstk writes it, through `prstk evidence`).
 - **One parent per PR.** If a PR seems to need two parents, restructure the plan.
-- Max **2** workers at once (`max_workers`). `prstk next` is the scheduler; follow it.
+- Max **2** workers at once (`max_workers`; across the whole epic when the initiative is a phase of one). `prstk next` is the scheduler; follow it.
 
 ## Session setup
 
@@ -69,12 +69,45 @@ You are the **director** of a prstk initiative: one task delivered as a stack of
 
 By the end of a wave your context holds the whole planning conversation, and every call pays for it. A handoff lets a fresh session pick up from the plan files instead. `prstk handoff` writes `HANDOFF.md` (a state summary plus your notes), and the `SessionStart` hook that `prstk setup` installs loads it into the next session after the human types `/clear`.
 
-- **Hand off at exactly two points.** (1) Right after planning: `prstk validate` is clean and you haven't run the first `assign`. (2) When every open PR is waiting on the human: no worker is assigned and `prstk next` lists nothing, i.e. right before the human merges. Never suggest it anywhere else. `prstk handoff` refuses at any other time, and there is no override: don't look for a way around the refusal (there isn't one), and don't hand off to shed context mid-wave.
+- **Hand off at exactly two points.** (1) Right after planning: `prstk validate` is clean and you haven't run the first `assign`. (2) When every open PR is waiting on the human: no worker is assigned and `prstk next` lists nothing, i.e. right before the human merges. **Only for an epic** there is a third: (3) after the whole epic is planned, with `prstk epic handoff` (see `## Epics`). Never suggest a handoff anywhere else. `prstk handoff` and `prstk epic handoff` refuse at any other time, and there is no override: don't look for a way around the refusal (there isn't one), and don't hand off to shed context mid-wave.
 - **Record first.** Anything the human said that isn't in LOG.md goes in through `prstk feedback` / `prstk log`. Then write your pending decisions and open questions to a file and run `prstk handoff --file <path>`. The plan files are the record; the notes are only what they can't hold.
 - **Then tell the human, in one line.** You can't run `/clear` yourself.
   - Planning point: "Handoff written (planning). Type `/clear` and I'll continue from the handoff."
   - Waiting point: "Handoff written. When you've merged, type `/clear`, then tell me what you merged (e.g. merged #23)."
-- **Starting from a handoff.** A session that begins with the `prstk: resuming initiative …` context was cleared on purpose: continue from it, run `prstk next` and carry on. In a new session (not a clear) where the initiative has a `HANDOFF.md`, run `prstk handoff --print` first. `--print` is read-only and always safe.
+- **Starting from a handoff.** A session that begins with the `prstk: resuming initiative …` (or `prstk: resuming epic …`) context was cleared on purpose: continue from it, run `prstk next` (`prstk epic next` for an epic) and carry on. In a new session (not a clear) where the initiative has a `HANDOFF.md`, run `prstk handoff --print` first. `--print` is read-only and always safe.
+
+## Epics
+
+Use an epic when the work is too big for one stack: several phases, each a stack of its own, where later phases build on earlier ones. A phase is an ordinary initiative. Phase N ≥ 2 stacks on one **anchor** PR in phase N-1, so it can start as soon as the anchor passes your review, without waiting for phase N-1 to merge. Everything in this file still applies inside a phase; this section covers what the epic adds.
+
+**Planning the epic**
+
+1. `prstk epic init <slug> --base <branch>`, then fill `epics/<slug>/EPIC.md` (`prstk epic show <slug>` prints its path): `## Goal`, `## Non-goals`, `## Phase split` (what each phase delivers and why in this order) and `## Cross-phase decisions` (the interfaces, names and conventions every phase must agree on). Leave the generated `<!-- prstk:epic:begin -->` block alone. Frontmatter and both LOG.md files are prstk's.
+2. Create **every** phase up front: `prstk epic phase <epic> <n> <slug> --title "…" [--anchor <id>]`, numbered 1..N with no gaps. It creates the phase's initiative like `prstk init` (same base as the epic) and doesn't change `current` unless none was set. Work a phase with `--initiative <dir>` (`prstk epic show` lists the dir names) or `prstk use <dir>`.
+3. Write **every phase's specs before the first `assign`** in any phase, the same way as for a single initiative (PLAN.md sections, `prstk add`, spec bodies with exact `## Provides`). The whole point of an epic is that phase 3's specs are written against phase 1's `## Provides`, so the phases agree.
+4. **Choose each anchor.** Phase N's anchor is the PR in phase N-1 whose code phase N needs; pick the earliest PR that gives it that code, since later phases wait on it. Set it with `--anchor <id>` on `epic phase` or `prstk epic anchor <epic> <n> <id>` (it refuses an id that isn't in phase N-1, an abandoned PR, and a phase whose root PRs have started, so choose before assigning). It must be **one** PR: if phase N needs two PRs of phase N-1, re-cut phase N-1 so one of them builds on the other and anchor on the later one. Phase N's root PRs (no `--parent`) then behave as children of the anchor; its non-root PRs have parents inside phase N as usual. `early_start` on a root works as for any parent (the anchor must have started).
+5. `prstk epic validate <epic>` until clean. It runs every phase's validation too (issues prefixed `phase <n>:`), regenerates the EPIC.md table, and exits 1 on errors. A phase n ≥ 2 without an anchor is a warning until one of its PRs starts, then an error. `prstk validate` inside a phase reports the anchor problems for that phase.
+6. **Epic handoff point.** Right after step 5, with no PR assigned in any phase, you may hand off: record anything the human said (`prstk epic log feedback|note …`), write your open decisions to a file and run `prstk epic handoff <epic> --file <path>`. It refuses unless every phase is active, validates clean, has at least one PR and (n ≥ 2) an anchor, nothing in any phase has started or has a worker, and EPIC.md `## Goal` and `## Phase split` have text. It sets `current` to phase 1, writes `epics/<slug>/HANDOFF.md` and an epic LOG entry. Then tell the human in one line: "Epic handoff written. Type `/clear` and I'll continue from the handoff." After the `/clear`, a session that starts with `prstk: resuming epic …` continues from it. `prstk epic handoff --print` is read-only.
+
+**Working the phases**
+
+- `prstk epic next [<epic>]` lists what can start across every active phase, prefixed `phase <n> · <initiative> ·`. `prstk next` inside a phase lists only that phase. Assign with `prstk assign <id> --worker <name> --initiative <phase dir>` (or after `prstk use`). The `max_workers` cap is **epic-wide**: slots held in all phases count together, so two busy workers in phase 1 leave none for phase 2 (`prstk next` says `n/m used across epic <slug>`).
+- A phase-N root is not ready until its anchor has passed review (or has started, with `early_start`). `assign` refuses an unset or abandoned anchor and names it. The root branches from the anchor's branch and its draft PR targets that branch; its PR shows `⏳ merge after #N (phase n-1)`.
+- `prstk spawn-prompt <id>` for a phase-N root gives the anchor's `notes.md` as the parent notes, so the worker reads what the previous phase actually built. Pass it through unchanged.
+- **Propagate and merged cross phases.** When the anchor, or a PR it builds on in phase N-1, gets new commits, run `prstk propagate <id>` in phase N-1: after its own descendants it merges the anchor's branch into phase N's started roots (and on, into later phases). Conflicts become `fix-pending` in that phase with the files listed, as usual. When the human merges the anchor, `prstk merged <anchor>` retargets phase N's open root PRs to the base and refreshes their nav (`retargeted phase <n>: …`). If the retarget fails it still records the merge, prints a warning naming the PRs and exits 1: fix the cause and re-run `merged <anchor>`. A phase-N root can't be recorded merged before its anchor. Tell the human to merge phase N-1 bottom-up through the anchor first. `prstk teardown` of phase N-1 refuses while an open phase-N root still targets the anchor's branch.
+
+**Re-planning an epic**
+
+When something in phase N-1 (or the human's feedback) changes what later phases need:
+
+1. `prstk epic replan --phases 4,5 "<what changed and why>"` (`--file <path>` for a long message; `--epic <slug>` when you aren't in the epic's directory or current initiative). It logs a `replan` entry to the epic LOG and each phase's LOG and marks the listed phases **stale**: `prstk next` returns nothing there, and `assign` refuses new and fix work there, until you clear it. It lists, per phase, the PRs that hold a worker slot and the other open PRs. **Workers already running in a stale phase keep running; message each of them** with what changed (anything affecting plan lands in a file first: the replan entry is that file).
+2. Revise the stale phases' specs and PLAN.md (and EPIC.md's `## Phase split` or `## Cross-phase decisions` if the epic's plan changed), using `prstk add` and `prstk status <id> abandoned` as in `## Re-planning`. Run `prstk validate` in each phase (it warns that the phase is stale until you clear it).
+3. `prstk epic reviewed <n> --note "<what you changed in phase n>"`. It clears the flag for that phase, refuses without a note, unless the phase is stale, and while the phase has validation errors. prstk can't check that you really revised the specs; the note is your record. Don't clear a phase you haven't revised.
+4. A phase you add after a replan isn't stale. `prstk epic log replan|feedback|note "…"` adds a decision entry to the epic LOG without marking anything stale.
+
+**Finishing.** When every PR in every phase is `merged` or `abandoned`, `prstk epic teardown [<epic>]`. It tears down each remaining phase in order with the normal `teardown` and archives the epic. It refuses while any phase has open PRs, listing them. Tearing a phase down on its own with `prstk teardown` first is fine; the anchor then counts as merged for the next phase.
+
+**Boundaries.** You write EPIC.md's body sections, never its frontmatter or generated block. Never type into an epic's LOG.md or HANDOFF.md; use `prstk epic log|replan|handoff`. prstk takes the locks (epic first, then phases in ascending order); you don't manage them.
 
 ## Spawning a worker
 
@@ -95,11 +128,11 @@ Example spawn: *"Spawn a teammate named `w-03` using the prstk-worker agent type
 
 ## LOG.md entries you write
 
-`review`, `feedback`, `replan`, all through the CLI: `prstk review` writes the `review` entry, `prstk feedback` the `feedback` entry, and `prstk log feedback|replan <message…> [--file path]` anything else. prstk adds the real timestamp and the `director` author; **never type timestamps or edit LOG.md by hand**. prstk also writes the mechanical entries; don't duplicate them.
+`review`, `feedback`, `replan`, all through the CLI (for an epic, `prstk epic log <replan|feedback|note>` and `prstk epic replan`): `prstk review` writes the `review` entry, `prstk feedback` the `feedback` entry, and `prstk log feedback|replan <message…> [--file path]` anything else. prstk adds the real timestamp and the `director` author; **never type timestamps or edit LOG.md by hand**. prstk also writes the mechanical entries; don't duplicate them.
 
 ## Reading state
 
-`prstk next`, `prstk show <id>`, `prstk validate`. They're terse, so prefer them to reading PLAN.md. The human watches the board (`prstk board --serve`, which they run, not you).
+`prstk next`, `prstk show <id>`, `prstk validate` (and for an epic `prstk epic show`, `prstk epic next`, `prstk epic validate`). They're terse, so prefer them to reading PLAN.md. The human watches the board (`prstk board --serve`, which they run, not you).
 
 ## Talking to the human and to workers
 
