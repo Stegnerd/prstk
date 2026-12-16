@@ -301,7 +301,7 @@ func TestStaleGateInNext(t *testing.T) {
 	f.setStale(2, "phase 1 replanned")
 	p2 = f.load(p2.Dir)
 	c, free := p2.Next()
-	if len(c) != 0 || free != 2 {
+	if len(c) != 0 || free != 3 { // the epic-wide cap (EPIC.md max_workers 3)
 		t.Fatalf("stale phase offered %v (free %d)", c, free)
 	}
 	err := p2.PhaseGate()

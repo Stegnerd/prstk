@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"fmt"
 	"slices"
 	"sort"
 )
@@ -13,11 +14,23 @@ func (in *Initiative) IsReady(p *Spec) bool {
 	return in.parentAllowsStart(p)
 }
 
-// parentAllowsStart: no parent, parent passed review, or early_start with
-// parent ≥ in-progress.
+// parentAllowsStart: no upstream, upstream passed review, or early_start
+// with upstream ≥ in-progress. The upstream of a root of phase n ≥ 2 is the
+// anchor in phase n-1 (see AnchorOf): an unset, missing or abandoned anchor
+// never allows a start, and a landed one (merged, or its phase archived)
+// always does.
 func (in *Initiative) parentAllowsStart(p *Spec) bool {
 	if p.Parent == "" {
-		return true
+		ra := in.AnchorOf(p)
+		switch {
+		case ra == nil:
+			return true
+		case ra.Spec == nil || ra.Spec.Status == Abandoned:
+			return false
+		case ra.Landed:
+			return true
+		}
+		return ra.Spec.Status.PassedReview() || (p.EarlyStart && ra.Spec.Status.Started())
 	}
 	par := in.PR(p.Parent)
 	if par == nil {
@@ -27,6 +40,58 @@ func (in *Initiative) parentAllowsStart(p *Spec) bool {
 		return true
 	}
 	return p.EarlyStart && par.Status.Started()
+}
+
+// RootAnchor is what a root PR of phase n ≥ 2 stacks on: the anchor PR in
+// phase n-1.
+type RootAnchor struct {
+	Phase  int         // n-1
+	ID     string      // PLAN.md anchor ("" when unset)
+	Spec   *Spec       // nil when unset, missing, or phase n-1 can't load
+	Prev   *Initiative // phase n-1 (nil when it can't load)
+	Landed bool        // the anchor is merged, or phase n-1 is archived
+	Err    error       // loading phase n-1 or finding the anchor failed
+}
+
+// Live reports whether p still stacks on the anchor's branch: the anchor
+// exists, isn't abandoned and hasn't landed.
+func (r *RootAnchor) Live() bool {
+	return r != nil && r.Spec != nil && !r.Landed && r.Spec.Status != Abandoned
+}
+
+// Ref is "<phase>/<id>", e.g. "1/03".
+func (r *RootAnchor) Ref() string { return fmt.Sprintf("%d/%s", r.Phase, r.ID) }
+
+// Problem explains why a root can't start on this anchor ("" when it can
+// as far as the anchor is concerned): the anchor is unset, missing or
+// abandoned.
+func (r *RootAnchor) Problem(in *Initiative) string {
+	switch {
+	case r.ID == "":
+		return fmt.Sprintf("phase %d has no anchor; prstk epic anchor %s %d <id>", r.Phase+1, in.Meta.Epic, r.Phase+1)
+	case r.Err != nil:
+		return r.Err.Error()
+	case r.Spec.Status == Abandoned:
+		return fmt.Sprintf("anchor %s is abandoned; re-anchor phase %d (prstk epic anchor %s %d <id>)", r.Ref(), r.Phase+1, in.Meta.Epic, r.Phase+1)
+	}
+	return ""
+}
+
+// AnchorOf returns the anchor p stacks on when p is a root (no parent) of
+// phase n ≥ 2 of an epic; nil otherwise.
+func (in *Initiative) AnchorOf(p *Spec) *RootAnchor {
+	if p.Parent != "" || !in.InEpic() || in.Meta.Phase < 2 {
+		return nil
+	}
+	r := &RootAnchor{Phase: in.Meta.Phase - 1, ID: in.Meta.Anchor}
+	r.Spec, r.Prev, r.Err = in.Anchor()
+	if r.Spec == nil && r.Err == nil && r.ID != "" {
+		r.Err = fmt.Errorf("anchor %s can't be found", r.Ref())
+	}
+	if r.Spec != nil {
+		r.Landed = r.Spec.Status == Merged || (r.Prev != nil && r.Prev.Archived())
+	}
+	return r
 }
 
 // Descendants returns all descendants of id in parent-first (preorder) order.
@@ -69,6 +134,7 @@ func (in *Initiative) Roots() []*Spec {
 	return out
 }
 
+// SlotsUsed counts this initiative's slot-holding PRs.
 func (in *Initiative) SlotsUsed() int {
 	n := 0
 	for _, p := range in.PRs {
@@ -77,6 +143,67 @@ func (in *Initiative) SlotsUsed() int {
 		}
 	}
 	return n
+}
+
+// EpicSlots is slots used and the cap across the epic (or this initiative
+// alone when not in an epic). In an epic it counts the slot-holding PRs of
+// every active phase (archived phases count 0; this initiative counts with
+// its in-memory state) against Epic.MaxWorkers. A missing epic or an
+// unloadable phase is an error, and callers fail closed.
+func (in *Initiative) EpicSlots() (used, max int, err error) {
+	if !in.InEpic() {
+		return in.SlotsUsed(), in.MaxWorkers(), nil
+	}
+	e, err := in.Epic()
+	if err != nil {
+		return in.SlotsUsed(), in.MaxWorkers(), err
+	}
+	used, err = e.slotsUsed(in)
+	return used, e.MaxWorkers(), err
+}
+
+// SlotsUsed counts slot-holding PRs across the epic's active phases.
+func (e *Epic) SlotsUsed() (int, error) { return e.slotsUsed(nil) }
+
+// slotsUsed counts slot-holding PRs across the active phases, using self
+// (when not nil and active) in place of its copy on disk.
+func (e *Epic) slotsUsed(self *Initiative) (used int, err error) {
+	counted := false
+	for _, ph := range e.Meta.Phases {
+		if self != nil && ph.Initiative == self.Name {
+			counted = true
+			if !self.Archived() {
+				used += self.SlotsUsed()
+			}
+			continue
+		}
+		dir, archived, err := e.InitiativeDir(ph.Phase)
+		if err != nil {
+			return used, err
+		}
+		if archived {
+			continue
+		}
+		o, err := LoadInitiative(dir)
+		if err != nil {
+			return used, fmt.Errorf("phase %d: %w", ph.Phase, err)
+		}
+		used += o.SlotsUsed()
+	}
+	if self != nil && !counted && !self.Archived() {
+		used += self.SlotsUsed()
+	}
+	return used, nil
+}
+
+// SlotsText is "<used>/<max> used", plus " across epic <slug>" in an epic.
+// When the epic count fails it falls back to this initiative's own count.
+func (in *Initiative) SlotsText() string {
+	used, max, err := in.EpicSlots()
+	if in.InEpic() && err == nil {
+		return fmt.Sprintf("%d/%d used across epic %s", used, max, in.Meta.Epic)
+	}
+	return fmt.Sprintf("%d/%d used", used, max)
 }
 
 // Candidate is one line of `prstk next`.
@@ -90,9 +217,14 @@ type Candidate struct {
 
 // Next implements §7. A candidate that conflicts_with a PR currently holding a
 // slot (or one already picked in this round) is deferred so siblings touching
-// the same files never run at the same time.
+// the same files never run at the same time. In an epic, free slots are
+// counted across the epic (EpicSlots); if that count fails, nothing is free.
 func (in *Initiative) Next() (cands []Candidate, free int) {
-	free = in.MaxWorkers() - in.SlotsUsed()
+	used, limit, err := in.EpicSlots()
+	if err != nil {
+		return nil, 0
+	}
+	free = limit - used
 	if free <= 0 {
 		return nil, max(free, 0)
 	}
@@ -155,12 +287,16 @@ func (in *Initiative) ConflictBlocker(p *Spec) string {
 }
 
 // BaseFor is the GitHub base branch for p: its parent's branch, or the
-// initiative base when it has no parent or the parent is merged.
+// initiative base when it has no parent or the parent is merged. A root of
+// phase n ≥ 2 targets the anchor's branch while the anchor is live (not
+// merged, not abandoned, phase n-1 not archived).
 func (in *Initiative) BaseFor(p *Spec) string {
 	if p.Parent != "" {
 		if par := in.PR(p.Parent); par != nil && par.Status != Merged {
 			return par.Branch
 		}
+	} else if ra := in.AnchorOf(p); ra.Live() {
+		return ra.Spec.Branch
 	}
 	return in.Meta.BaseBranch
 }
