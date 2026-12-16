@@ -157,7 +157,11 @@ func cmdEpicReplan(a *App, epicArg string, phases []int, msg []string, file stri
 		if err := e.MarkStale(phases, body, now); err != nil {
 			return "", err
 		}
-		epicEntry := fmt.Sprintf("phase %s marked stale\n\n%s", joinInts(phases), strings.TrimSpace(body))
+		noun := "phase"
+		if len(phases) > 1 {
+			noun = "phases"
+		}
+		epicEntry := fmt.Sprintf("%s %s marked stale\n\n%s", noun, joinInts(phases), strings.TrimSpace(body))
 		if err := e.AppendLog("replan", "director", epicEntry, now); err != nil {
 			return "", err
 		}

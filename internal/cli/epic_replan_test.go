@@ -116,7 +116,8 @@ func TestEpicReplanAndReviewed(t *testing.T) {
 	if _, errOut, code := e.try("validate", beta); code != 0 || !strings.Contains(errOut, "warning: phase 2 is stale since 2026-11-03 14:15 (alpha changed the API); revise its specs, then prstk epic reviewed 2") {
 		t.Fatalf("validate: exit %d, %s", code, errOut)
 	}
-	if _, errOut, code := e.try("epic", "validate"); code != 0 || !strings.Contains(errOut, "phase 2 is stale since") {
+	wantWarn := "warning: phase 2 is stale since 2026-11-03 14:15 (alpha changed the API); revise its specs, then prstk epic reviewed 2"
+	if _, errOut, code := e.try("epic", "validate"); code != 0 || !strings.Contains(errOut, wantWarn) || strings.Contains(errOut, "phase 2: phase 2") {
 		t.Fatalf("epic validate: exit %d, %s", code, errOut)
 	}
 
@@ -275,5 +276,19 @@ func TestEpicPhaseAddedAfterReplanIsNotStale(t *testing.T) {
 	}
 	if err := in.PhaseGate(); err != nil {
 		t.Fatalf("new phase gated: %v", err)
+	}
+}
+
+func TestEpicReplanLogNamesPhases(t *testing.T) {
+	e := epicTwoPhases(t)
+	e.run("epic", "replan", "--phases", "1,2", "both change")
+	l, _ := e.loadEpic("big").ReadLog()
+	if b := l[len(l)-1].Body; !strings.HasPrefix(b, "phases 1, 2 marked stale") {
+		t.Fatalf("epic log: %q", b)
+	}
+	e.run("epic", "replan", "--phases", "2", "just beta")
+	l, _ = e.loadEpic("big").ReadLog()
+	if b := l[len(l)-1].Body; !strings.HasPrefix(b, "phase 2 marked stale") {
+		t.Fatalf("epic log: %q", b)
 	}
 }
