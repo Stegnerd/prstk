@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -465,67 +466,21 @@ func orDash(s string) string {
 }
 
 func cmdPropagate(a *App, id string) error {
+	return a.withEpicLock(func() error { return propagateLocked(a, id) })
+}
+
+func propagateLocked(a *App, id string) error {
 	return a.mutate(func(in *plan.Initiative) (string, error) {
-		root := in.PR(id)
-		if root == nil {
+		if in.PR(id) == nil {
 			return "", fmt.Errorf("no PR %q", id)
 		}
 		now := a.Now()
-		skip := map[string]bool{}
-		var results []string
-		var conflicts int
-		for _, c := range in.Descendants(id) {
-			if skip[c.Parent] {
-				skip[c.ID] = true
-				continue
-			}
-			res := func(s string) { results = append(results, c.ID+" "+s) }
-			if c.Status == plan.Merged || c.Status == plan.Abandoned {
-				skip[c.ID] = true
-				res(string(c.Status) + ", skipped")
-				continue
-			}
-			wt := in.Worktree(c.ID)
-			if !exists(wt) {
-				res("not started")
-				continue
-			}
-			if dirty, err := a.Git.Dirty(wt); err != nil || dirty {
-				skip[c.ID] = true
-				res("dirty worktree, skipped subtree")
-				continue
-			}
-			parentBranch := in.PR(c.Parent).Branch
-			before, _ := a.Git.Run(wt, "rev-parse", "HEAD")
-			_, err := a.Git.Run(wt, "merge", "--no-ff", "--no-edit", parentBranch)
-			if err != nil {
-				files := a.Git.ConflictedFiles(wt)
-				a.Git.Run(wt, "merge", "--abort")
-				skip[c.ID] = true
-				if len(files) == 0 {
-					res("merge failed: " + err.Error())
-					continue
-				}
-				conflicts++
-				c.SetStatus(plan.FixPending, now)
-				c.BlockedReason = fmt.Sprintf("merge conflict with %s: %s", c.Parent, strings.Join(files, ", "))
-				c.BlockedFrom, c.Worker = "", ""
-				if err := c.Save(); err != nil {
-					return "", err
-				}
-				res("conflict → fix-pending (" + strings.Join(files, ", ") + ")")
-				continue
-			}
-			after, _ := a.Git.Run(wt, "rev-parse", "HEAD")
-			if before == after && !a.Git.Unpushed(wt, c.Branch) {
-				res("up to date")
-				continue
-			}
-			if _, err := a.Git.Run(wt, "push", "-u", "origin", c.Branch); err != nil {
-				res("merged, push failed")
-				continue
-			}
-			res("merged+pushed")
+		reached := map[string]bool{id: true}
+		results, err := a.propagateTree(in, in.Descendants(id), reached, now, func(c *plan.Spec) (string, string) {
+			return in.PR(c.Parent).Branch, c.Parent
+		})
+		if err != nil {
+			return "", err
 		}
 		summary := "nothing to propagate"
 		if len(results) > 0 {
@@ -534,11 +489,213 @@ func cmdPropagate(a *App, id string) error {
 		if err := in.AppendLog(now, "propagate", fmt.Sprintf("from %s: %s", id, summary)); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("propagate %s: %s", id, summary), nil
+		msg := fmt.Sprintf("propagate %s: %s", id, summary)
+		lines, err := a.propagateAcross(in, reached, now)
+		if len(lines) > 0 {
+			msg += "\n" + strings.Join(lines, "\n")
+		}
+		if err != nil {
+			// Phase n-1 is done and recorded; say so, then fail.
+			a.out("%s", msg)
+			return msg, err
+		}
+		return msg, nil
 	})
 }
 
+// propagateTree merges each PR's upstream branch into its worktree, in the
+// given order (every PR after its upstream). A PR whose upstream was skipped
+// (merged, abandoned, dirty, conflict) is skipped silently, with its
+// subtree. reached gains every PR whose branch now holds its upstream's
+// changes. upstream returns the branch to merge and the name a conflict
+// reason gives it.
+func (a *App) propagateTree(in *plan.Initiative, items []*plan.Spec, reached map[string]bool, now time.Time, upstream func(*plan.Spec) (branch, label string)) ([]string, error) {
+	skip := map[string]bool{}
+	var results []string
+	for _, c := range items {
+		if c.Parent != "" && skip[c.Parent] {
+			skip[c.ID] = true
+			continue
+		}
+		res := func(s string) { results = append(results, c.ID+" "+s) }
+		if c.Status == plan.Merged || c.Status == plan.Abandoned {
+			skip[c.ID] = true
+			res(string(c.Status) + ", skipped")
+			continue
+		}
+		wt := in.Worktree(c.ID)
+		if !exists(wt) {
+			res("not started")
+			continue
+		}
+		if dirty, err := a.Git.Dirty(wt); err != nil || dirty {
+			skip[c.ID] = true
+			res("dirty worktree, skipped subtree")
+			continue
+		}
+		upBranch, upLabel := upstream(c)
+		before, _ := a.Git.Run(wt, "rev-parse", "HEAD")
+		_, err := a.Git.Run(wt, "merge", "--no-ff", "--no-edit", upBranch)
+		if err != nil {
+			files := a.Git.ConflictedFiles(wt)
+			a.Git.Run(wt, "merge", "--abort")
+			skip[c.ID] = true
+			if len(files) == 0 {
+				res("merge failed: " + err.Error())
+				continue
+			}
+			c.SetStatus(plan.FixPending, now)
+			c.BlockedReason = fmt.Sprintf("merge conflict with %s: %s", upLabel, strings.Join(files, ", "))
+			c.BlockedFrom, c.Worker = "", ""
+			if err := c.Save(); err != nil {
+				return results, err
+			}
+			res("conflict → fix-pending (" + strings.Join(files, ", ") + ")")
+			continue
+		}
+		reached[c.ID] = true
+		after, _ := a.Git.Run(wt, "rev-parse", "HEAD")
+		if before == after && !a.Git.Unpushed(wt, c.Branch) {
+			res("up to date")
+			continue
+		}
+		if _, err := a.Git.Run(wt, "push", "-u", "origin", c.Branch); err != nil {
+			res("merged, push failed")
+			continue
+		}
+		res("merged+pushed")
+	}
+	return results, nil
+}
+
+// propagateAcross carries a propagate in phase n-1 (cur) on into phase n
+// when phase n's anchor is among the PRs it reached: the anchor's branch is
+// merged into each started root of phase n and on down its subtree. If that
+// reaches phase n's own anchor for n+1, it continues into n+1, and so on.
+// It returns one "phase <n>: …" line per phase it went into.
+//
+// Locking: the caller holds the epic lock and phase n-1's lock;
+// withPhaseLocks takes phases n..last in ascending order.
+func (a *App) propagateAcross(cur *plan.Initiative, reached map[string]bool, now time.Time) ([]string, error) {
+	if !cur.InEpic() || cur.Archived() {
+		return nil, nil
+	}
+	e, err := cur.Epic()
+	if err != nil {
+		return nil, err
+	}
+	next := cur.Meta.Phase + 1
+	if e.Phase(next) == nil {
+		return nil, nil
+	}
+	// Cheap unlocked look first, so a propagate that can't cross takes no
+	// other phase's lock.
+	peek, err := e.LoadPhase(next)
+	if err != nil {
+		return nil, fmt.Errorf("phase %d: %w", next, err)
+	}
+	if peek.Archived() || !reached[peek.Meta.Anchor] {
+		return nil, nil
+	}
+	last := e.Meta.Phases[len(e.Meta.Phases)-1].Phase
+	var lines []string
+	err = a.withPhaseLocks(e, next, last, func(phases map[int]*plan.Initiative) error {
+		prev, prevReached := cur, reached
+		for n := next; n <= last; n++ {
+			in := phases[n]
+			if in == nil || in.Meta.Anchor == "" || !prevReached[in.Meta.Anchor] {
+				return nil
+			}
+			anchor := prev.PR(in.Meta.Anchor)
+			if anchor == nil || anchor.Status == plan.Merged || anchor.Status == plan.Abandoned {
+				return nil
+			}
+			label := fmt.Sprintf("%d/%s", prev.Meta.Phase, anchor.ID)
+			var items []*plan.Spec
+			for _, r := range in.PRs {
+				if r.Parent == "" {
+					items = append(append(items, r), in.Descendants(r.ID)...)
+				}
+			}
+			nextReached := map[string]bool{}
+			results, err := a.propagateTree(in, items, nextReached, now, func(c *plan.Spec) (string, string) {
+				if c.Parent == "" {
+					return anchor.Branch, label
+				}
+				return in.PR(c.Parent).Branch, c.Parent
+			})
+			if err != nil {
+				return fmt.Errorf("phase %d: %w", n, err)
+			}
+			summary := "nothing to propagate"
+			if len(results) > 0 {
+				summary = strings.Join(results, ", ")
+			}
+			if err := in.AppendLog(now, "propagate", fmt.Sprintf("from %s: %s", label, summary)); err != nil {
+				return fmt.Errorf("phase %d: %w", n, err)
+			}
+			lines = append(lines, fmt.Sprintf("phase %d: %s", n, summary))
+			prev, prevReached = in, nextReached
+		}
+		return nil
+	})
+	return lines, err
+}
+
+// withPhaseLocks runs fn holding the locks of phases from..to (inclusive) in
+// ascending order. Archived phases are left out of the map (they take no
+// lock); a phase that can't be found is an error. Each phase it loaded has
+// its PLAN.md block and board regenerated afterwards, also when fn fails.
+//
+// Lock order, for every prstk command that holds more than one lock: the
+// epic lock first, then phase initiative locks in ascending phase order,
+// holding each while taking the next. Never take a lower phase's lock, or
+// the epic lock, while holding a higher phase's lock. flock isn't reentrant
+// across separate opens, so never call this for a phase whose lock the
+// caller already holds.
+func (a *App) withPhaseLocks(e *plan.Epic, from, to int, fn func(map[int]*plan.Initiative) error) error {
+	phases := map[int]*plan.Initiative{}
+	var dirs []string
+	var locks []*plan.Lock
+	defer func() {
+		for _, d := range dirs { // still under the locks
+			a.regenerate(d)
+		}
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].Release()
+		}
+	}()
+	for n := from; n <= to; n++ {
+		if e.Phase(n) == nil {
+			continue
+		}
+		dir, archived, err := e.InitiativeDir(n)
+		if err != nil {
+			return err
+		}
+		if archived {
+			continue
+		}
+		lock, err := plan.AcquireLock(filepath.Join(dir, ".lock"), 30*time.Second)
+		if err != nil {
+			return err
+		}
+		locks = append(locks, lock)
+		in, err := e.LoadPhase(n)
+		if err != nil {
+			return err
+		}
+		phases[n] = in
+		dirs = append(dirs, dir)
+	}
+	return fn(phases)
+}
+
 func cmdMerged(a *App, id string) error {
+	return a.withEpicLock(func() error { return mergedLocked(a, id) })
+}
+
+func mergedLocked(a *App, id string) error {
 	return a.mutate(func(in *plan.Initiative) (string, error) {
 		p := in.PR(id)
 		if p == nil {
@@ -551,13 +708,24 @@ func cmdMerged(a *App, id string) error {
 		if err != nil {
 			return "", err
 		}
-		par := in.PR(p.Parent)
-		if par != nil && par.Status != plan.Merged {
+		// up is what p stacks on: its parent, or for a root of phase n ≥ 2
+		// the anchor in phase n-1 (landed once merged or its phase archived).
+		up := in.PR(p.Parent)
+		var upName, upRun string
+		upMerged := up == nil || up.Status == plan.Merged
+		if up != nil {
+			upName, upRun = "parent "+up.ID, "merged "+up.ID
+		} else if ra := in.AnchorOf(p); ra != nil && ra.Spec != nil && ra.Spec.Status != plan.Abandoned {
+			up, upMerged = ra.Spec, ra.Landed
+			upName = "anchor " + ra.Ref()
+			upRun = fmt.Sprintf("merged %s in phase %d (--initiative=%s)", ra.ID, ra.Phase, ra.Prev.Name)
+		}
+		if !upMerged {
 			if info.State == "MERGED" && info.BaseRef != "" && info.BaseRef != in.Meta.BaseBranch {
-				return "", fmt.Errorf("#%d was merged into %s (parent %s's branch), not %s; its changes reach %s when %s merges. Run merged %s first, then merged %s",
-					p.PRNumber, info.BaseRef, par.ID, in.Meta.BaseBranch, in.Meta.BaseBranch, prRef(par), par.ID, id)
+				return "", fmt.Errorf("#%d was merged into %s (%s's branch), not %s; its changes reach %s when %s merges. Run %s first, then merged %s",
+					p.PRNumber, info.BaseRef, upName, in.Meta.BaseBranch, in.Meta.BaseBranch, prRef(up), upRun, id)
 			}
-			return "", fmt.Errorf("parent %s isn't merged yet (%s); merge bottom-up", par.ID, par.Status)
+			return "", fmt.Errorf("%s isn't merged yet (%s); merge bottom-up", upName, up.Status)
 		}
 		if info.State != "MERGED" || info.MergedAt == "" {
 			return "", fmt.Errorf("#%d is not merged on GitHub (state %s)", p.PRNumber, info.State)
@@ -568,13 +736,13 @@ func cmdMerged(a *App, id string) error {
 		landNote := ""
 		if info.BaseRef != "" && info.BaseRef != in.Meta.BaseBranch && p.Status != plan.Merged {
 			carried := false
-			if par != nil && par.PRNumber > 0 {
-				if pi, err := a.GH.View(in.Meta.Repo, par.PRNumber); err == nil && pi.MergedAt != "" && mergedNotAfter(info.MergedAt, pi.MergedAt) {
+			if up != nil && up.PRNumber > 0 {
+				if pi, err := a.GH.View(in.Meta.Repo, up.PRNumber); err == nil && pi.MergedAt != "" && mergedNotAfter(info.MergedAt, pi.MergedAt) {
 					carried = true
 				}
 			}
 			if carried {
-				landNote = fmt.Sprintf("merged into %s, carried to %s by #%d", info.BaseRef, in.Meta.BaseBranch, par.PRNumber)
+				landNote = fmt.Sprintf("merged into %s, carried to %s by #%d", info.BaseRef, in.Meta.BaseBranch, up.PRNumber)
 			} else {
 				landWarn = fmt.Errorf("⚠ #%d was merged into %s, not %s, and nothing carried it over: its changes are NOT in %s. Open a new PR from %s to %s",
 					p.PRNumber, info.BaseRef, in.Meta.BaseBranch, in.Meta.BaseBranch, info.BaseRef, in.Meta.BaseBranch)
@@ -616,6 +784,17 @@ func cmdMerged(a *App, id string) error {
 		if _, err := a.updateStackNav(in); err != nil {
 			return strings.Join(parts, " · "), err
 		}
+		// p anchors the next phase: its roots go to the base too.
+		crossNote, crossWarn, err := a.retargetNextPhase(in, p, now)
+		if err != nil {
+			return strings.Join(parts, " · "), err
+		}
+		if crossNote != "" {
+			parts = append(parts, crossNote)
+		}
+		if crossWarn != nil {
+			parts = append(parts, crossWarn.Error())
+		}
 		if first {
 			if err := in.AppendLog(now, "merged", strings.Join(parts, " · ")); err != nil {
 				return "", err
@@ -638,11 +817,88 @@ func cmdMerged(a *App, id string) error {
 			parts = append(parts, "worktree removed")
 		}
 		msg := strings.Join(parts, " · ")
-		if landWarn != nil {
+		warn := landWarn
+		if warn == nil {
+			warn = crossWarn
+		}
+		if warn != nil {
 			a.out("%s", msg) // the record succeeded; the error is the warning
 		}
-		return msg, landWarn
+		return msg, warn
 	})
+}
+
+// retargetNextPhase runs when anchor (in phase n-1, in) is recorded merged
+// and is phase n's anchor: under phase n's lock it retargets each open root
+// PR of phase n to the base branch and refreshes phase n's stack nav. note
+// is "retargeted phase <n>: #a, #b → <base>". warn lists the roots it
+// couldn't retarget: the merge stays recorded, and a re-run of merged
+// retries them. err is for a phase n that can't be found or locked.
+//
+// Locking: the caller holds the epic lock and phase n-1's lock.
+func (a *App) retargetNextPhase(in *plan.Initiative, anchor *plan.Spec, now time.Time) (note string, warn, err error) {
+	if !in.InEpic() || in.Archived() {
+		return "", nil, nil
+	}
+	e, err := in.Epic()
+	if err != nil {
+		return "", nil, err
+	}
+	n := in.Meta.Phase + 1
+	if e.Phase(n) == nil {
+		return "", nil, nil
+	}
+	peek, err := e.LoadPhase(n)
+	if err != nil {
+		return "", nil, fmt.Errorf("phase %d: %w", n, err)
+	}
+	if peek.Archived() || peek.Meta.Anchor != anchor.ID {
+		return "", nil, nil
+	}
+	err = a.withPhaseLocks(e, n, n, func(phases map[int]*plan.Initiative) error {
+		nx := phases[n]
+		if nx == nil || nx.Meta.Anchor != anchor.ID {
+			return nil
+		}
+		base := nx.Meta.BaseBranch
+		var done, failed []string
+		for _, r := range nx.PRs {
+			if r.Parent != "" || r.PRNumber <= 0 || r.Status == plan.Merged || r.Status == plan.Abandoned {
+				continue
+			}
+			ri, err := a.GH.View(nx.Meta.Repo, r.PRNumber)
+			if err != nil {
+				failed = append(failed, fmt.Sprintf("#%d (%v)", r.PRNumber, err))
+				continue
+			}
+			if ri.State != "OPEN" || ri.BaseRef == base {
+				continue
+			}
+			if err := a.GH.EditBase(nx.Meta.Repo, r.PRNumber, base); err != nil {
+				failed = append(failed, fmt.Sprintf("#%d (%v)", r.PRNumber, err))
+				continue
+			}
+			done = append(done, fmt.Sprintf("#%d", r.PRNumber))
+		}
+		if len(done) > 0 {
+			note = fmt.Sprintf("retargeted phase %d: %s → %s", n, strings.Join(done, ", "), base)
+			if err := nx.AppendLog(now, "retarget", fmt.Sprintf("anchor %d/%s merged: %s → %s", in.Meta.Phase, anchor.ID, strings.Join(done, ", "), base)); err != nil {
+				return err
+			}
+		}
+		var navErr error
+		if _, err := a.updateStackNav(nx); err != nil {
+			navErr = fmt.Errorf("phase %d %w", n, err)
+		}
+		if len(failed) > 0 {
+			warn = fmt.Errorf("⚠ couldn't retarget phase %d: %s; they still target %s. Run gh pr edit <n> --base %s, or re-run merged %s",
+				n, strings.Join(failed, ", "), anchor.Branch, base, anchor.ID)
+		} else if navErr != nil {
+			warn = navErr
+		}
+		return nil
+	})
+	return note, warn, err
 }
 
 // prRef is "#N" for a PR with a number, otherwise its id.
