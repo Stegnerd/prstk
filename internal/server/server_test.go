@@ -41,7 +41,7 @@ func TestAPIAndSSE(t *testing.T) {
 
 	var idx []indexEntry
 	getJSON(t, ts.URL+"/api/initiatives", &idx)
-	if len(idx) != 1 || idx[0].Key != "dalton-sample_proj/2026-11-03-1415-pokemon-api" || idx[0].PRs != 1 {
+	if len(idx) != 1 || idx[0].Key != "dalton-sample_proj/2026-11-03-1415-pokemon-api" || idx[0].PRs != 1 || idx[0].RepoKey != "dalton-sample_proj" {
 		t.Fatalf("index: %+v", idx)
 	}
 	var board map[string]any

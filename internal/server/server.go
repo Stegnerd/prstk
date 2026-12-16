@@ -170,6 +170,7 @@ type indexEntry struct {
 	Key        string `json:"key"`
 	Initiative string `json:"initiative"`
 	Repo       string `json:"repo"`
+	RepoKey    string `json:"repo_key"` // dir under the plans home, e.g. "stegnerd-prstk"
 	Dir        string `json:"dir"`
 	PRs        int    `json:"prs"`
 	Slots      int    `json:"slots"`
@@ -183,7 +184,7 @@ func (s *Server) apiIndex(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		list = append(list, indexEntry{Key: k, Initiative: in.Meta.Initiative, Repo: in.Meta.Repo, Dir: in.Name,
+		list = append(list, indexEntry{Key: k, Initiative: in.Meta.Initiative, Repo: in.Meta.Repo, RepoKey: in.RepoKey, Dir: in.Name,
 			PRs: len(in.PRs), Slots: in.SlotsUsed(), MaxWorkers: in.MaxWorkers()})
 	}
 	writeJSON(w, list)

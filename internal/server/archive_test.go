@@ -116,7 +116,9 @@ type archRow struct {
 	Key        string `json:"key"`
 	Initiative string `json:"initiative"`
 	Repo       string `json:"repo"`
+	RepoKey    string `json:"repo_key"`
 	Dir        string `json:"dir"`
+	Date       string `json:"date"`
 	PRs        int    `json:"prs"`
 	Legacy     bool   `json:"legacy"`
 }
@@ -126,10 +128,10 @@ func TestArchiveListAcrossRepos(t *testing.T) {
 	var rows []archRow
 	jsonOf(t, ts.URL+"/api/archives", &rows)
 	want := []archRow{
-		{repoA + "/2026-11-03-1415-gamma", "gamma", "dalton/sample_proj", "2026-11-03-1415-gamma", 2, false},
-		{repoB + "/2026-11-02-0800-beta", "beta", "dalton/other_repo", "2026-11-02-0800-beta", 2, false},
-		{repoA + "/2026-11-01-1000-alpha", "alpha", "dalton/sample_proj", "2026-11-01-1000-alpha", 2, false},
-		{repoA + "/legacy/2026-10-30-0900-old-thing.md", "old-thing", "dalton/sample_proj", "2026-10-30-0900-old-thing", 0, true},
+		{repoA + "/2026-11-03-1415-gamma", "gamma", "dalton/sample_proj", repoA, "2026-11-03-1415-gamma", "2026-11-03", 2, false},
+		{repoB + "/2026-11-02-0800-beta", "beta", "dalton/other_repo", repoB, "2026-11-02-0800-beta", "2026-11-02", 2, false},
+		{repoA + "/2026-11-01-1000-alpha", "alpha", "dalton/sample_proj", repoA, "2026-11-01-1000-alpha", "2026-11-01", 2, false},
+		{repoA + "/legacy/2026-10-30-0900-old-thing.md", "old-thing", "dalton/sample_proj", repoA, "2026-10-30-0900-old-thing", "2026-10-30", 0, true},
 	}
 	if len(rows) != len(want) {
 		t.Fatalf("got %d rows, want %d: %+v", len(rows), len(want), rows)
@@ -145,6 +147,9 @@ func TestArchiveListAcrossRepos(t *testing.T) {
 	jsonOf(t, ts.URL+"/api/initiatives", &active)
 	if len(active) != 1 || active[0]["initiative"] != "live" {
 		t.Fatalf("/api/initiatives: %v", active)
+	}
+	if active[0]["repo_key"] != repoA {
+		t.Fatalf("/api/initiatives repo_key: %v", active[0])
 	}
 	if _, has := active[0]["archived"]; has {
 		t.Fatalf("/api/initiatives must not grow archive fields: %v", active[0])
@@ -516,5 +521,48 @@ func TestArchivedInitiativeWithUsage(t *testing.T) {
 	jsonOf(t, ts.URL+"/api/a/"+repoA+"/2026-11-01-1000-alpha", &alpha)
 	if alpha.Usage != nil {
 		t.Errorf("alpha usage: %+v", alpha.Usage)
+	}
+}
+
+// Every archive row carries a non-empty repo and the right repo_key and date,
+// including a legacy file with no frontmatter (repo falls back to the key),
+// a dated legacy file with frontmatter, and an undated dir.
+func TestArchiveRepoKeyAndDate(t *testing.T) {
+	ts, home := archiveFixture(t)
+	arch := plan.ArchiveRoot(filepath.Join(home, repoA))
+	os.WriteFile(filepath.Join(arch, "2026-10-01-0800-bare.md"), []byte("# Bare\n\nno frontmatter\n"), 0o644)
+	mkInit(t, arch, "adhoc-setup-command", "adhoc", "dalton/sample_proj")
+
+	var rows []archRow
+	jsonOf(t, ts.URL+"/api/archives", &rows)
+	byKey := map[string]archRow{}
+	for _, r := range rows {
+		byKey[r.Key] = r
+		if r.Repo == "" {
+			t.Errorf("%s: empty repo", r.Key)
+		}
+		if want := strings.SplitN(r.Key, "/", 2)[0]; r.RepoKey != want {
+			t.Errorf("%s: repo_key %q, want %q", r.Key, r.RepoKey, want)
+		}
+	}
+	for key, c := range map[string]struct{ repo, repoKey, date string }{
+		repoA + "/2026-11-03-1415-gamma":               {"dalton/sample_proj", repoA, "2026-11-03"},
+		repoB + "/2026-11-02-0800-beta":                {"dalton/other_repo", repoB, "2026-11-02"},
+		repoA + "/legacy/2026-10-30-0900-old-thing.md": {"dalton/sample_proj", repoA, "2026-10-30"},
+		repoA + "/legacy/2026-10-01-0800-bare.md":      {repoA, repoA, "2026-10-01"}, // no frontmatter: repo falls back to the key
+		repoA + "/adhoc-setup-command":                 {"dalton/sample_proj", repoA, ""},
+	} {
+		r, ok := byKey[key]
+		if !ok {
+			t.Errorf("missing %s", key)
+			continue
+		}
+		if r.Repo != c.repo || r.RepoKey != c.repoKey || r.Date != c.date {
+			t.Errorf("%s: got repo=%q repo_key=%q date=%q, want %+v", key, r.Repo, r.RepoKey, r.Date, c)
+		}
+	}
+	// Undated entries still sort last.
+	if last := rows[len(rows)-1]; last.Key != repoA+"/adhoc-setup-command" {
+		t.Errorf("undated should sort last, got %s", last.Key)
 	}
 }

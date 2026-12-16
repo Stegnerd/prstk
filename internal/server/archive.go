@@ -36,12 +36,22 @@ type archiveEntry struct {
 	Key        string `json:"key"` // dir: "<repoKey>/<dir>"; legacy: "<repoKey>/legacy/<file>.md"
 	Initiative string `json:"initiative"`
 	Repo       string `json:"repo"`
+	RepoKey    string `json:"repo_key"` // dir under the plans home, e.g. "stegnerd-prstk"
 	Dir        string `json:"dir"`
-	PRs        int    `json:"prs"`
+	Date       string `json:"date"` // "YYYY-MM-DD" from the name's date prefix, "" if none
+	PRs        int    `json:"prs"`  // 0 for legacy
 	Legacy     bool   `json:"legacy"`
 }
 
 var datePrefixRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:-\d{4})?`)
+
+// dateOf is the YYYY-MM-DD part of name's date prefix, or "" if it has none.
+func dateOf(name string) string {
+	if p := datePrefixRe.FindString(name); p != "" {
+		return p[:len("2006-01-02")]
+	}
+	return ""
+}
 
 // registerArchive adds the archive routes to mux.
 func (s *Server) registerArchive(mux *http.ServeMux) {
@@ -269,13 +279,13 @@ func (s *Server) archives() []archiveEntry {
 				if err != nil {
 					continue
 				}
-				out = append(out, archiveEntry{Key: repo + "/" + name, Initiative: in.Meta.Initiative, Repo: in.Meta.Repo, Dir: name, PRs: len(in.PRs)})
+				out = append(out, archiveEntry{Key: repo + "/" + name, Initiative: in.Meta.Initiative, Repo: in.Meta.Repo, RepoKey: repo, Dir: name, Date: dateOf(name), PRs: len(in.PRs)})
 			case e.Type().IsRegular() && strings.HasSuffix(name, ".md"):
 				d, err := s.loadLegacy(repo, name)
 				if err != nil {
 					continue
 				}
-				out = append(out, archiveEntry{Key: d.Key, Initiative: d.Initiative, Repo: d.Repo, Dir: d.Dir, Legacy: true})
+				out = append(out, archiveEntry{Key: d.Key, Initiative: d.Initiative, Repo: d.Repo, RepoKey: repo, Dir: d.Dir, Date: dateOf(d.Dir), Legacy: true})
 			}
 		}
 	}
