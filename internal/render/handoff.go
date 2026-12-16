@@ -200,11 +200,172 @@ func nextLines(in *plan.Initiative) []string {
 		if free == 0 {
 			why = "no free slots"
 		}
-		return []string{fmt.Sprintf("none · %s (%d/%d used)", why, in.SlotsUsed(), in.MaxWorkers())}
+		used, cap := in.SlotsUsed(), in.MaxWorkers()
+		if eu, ec, ok := epicSlots(in); ok {
+			used, cap = eu, ec
+		}
+		return []string{fmt.Sprintf("none · %s (%d/%d used)", why, used, cap)}
 	}
 	var out []string
 	for _, c := range cands {
 		out = append(out, fmt.Sprintf("%s %s · %s · %s · critical path %d", c.ID, in.PR(c.ID).Slug, c.Kind, c.Model, c.Critical))
 	}
 	return out
+}
+
+// epicSlots is the epic-wide slot count and cap for an initiative in an
+// epic: the slots held across the epic's active phases and the epic's
+// max_workers. ok is false outside an epic or when the epic won't load.
+func epicSlots(in *plan.Initiative) (used, cap int, ok bool) {
+	if !in.InEpic() {
+		return 0, 0, false
+	}
+	e, err := in.Epic()
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, p := range e.Meta.Phases {
+		if _, archived, err := e.InitiativeDir(p.Phase); err != nil || archived {
+			continue
+		}
+		ph, err := e.LoadPhase(p.Phase)
+		if err != nil {
+			continue
+		}
+		used += ph.SlotsUsed()
+	}
+	return used, e.MaxWorkers(), true
+}
+
+// ---- epic handoff ----
+
+// EpicHandoff builds an epic's HANDOFF.md: the header, EPIC.md's Goal,
+// Non-goals and Cross-phase decisions verbatim, the phase table, the warnings
+// of every phase, the epic LOG since the last epic handoff, then the
+// director's notes. phases are the loaded phase initiatives.
+func EpicHandoff(e *plan.Epic, phases []*plan.Initiative, log []plan.LogEntry, notes string, now time.Time) string {
+	return epicHandoff(e, phases, log, notes, now, "written")
+}
+
+// EpicHandoffLive is the same view for `epic handoff --print`: it says it is
+// the live state, not a written handoff.
+func EpicHandoffLive(e *plan.Epic, phases []*plan.Initiative, log []plan.LogEntry, notes string, now time.Time) string {
+	return epicHandoff(e, phases, log, notes, now, "live state as of")
+}
+
+func epicHandoff(e *plan.Epic, phases []*plan.Initiative, log []plan.LogEntry, notes string, now time.Time, when string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Epic handoff: %s\n\n", e.Slug)
+	fmt.Fprintf(&b, "- Epic: %s (%s) · base `%s` · max_workers %d\n", e.Slug, e.Meta.Repo, e.Meta.BaseBranch, e.MaxWorkers())
+	fmt.Fprintf(&b, "- Point: planning · %s %s\n", when, now.Format("2006-01-02 15:04"))
+	fmt.Fprintf(&b, "- EPIC.md: %s\n", e.EpicPath())
+
+	for _, sec := range []string{"Goal", "Non-goals", "Cross-phase decisions"} {
+		txt := plan.EpicSection(e.Body(), sec)
+		if txt == "" {
+			txt = "_empty_"
+		}
+		fmt.Fprintf(&b, "\n## %s\n\n%s\n", sec, txt)
+	}
+
+	b.WriteString("\n## Phases\n\n")
+	b.WriteString(epicPhaseTable(e, phases))
+
+	var warns []string
+	for _, in := range phases {
+		for _, is := range in.Validate(now) {
+			if is.Error || strings.HasPrefix(is.Msg, fmt.Sprintf("phase %d has no anchor", in.Meta.Phase)) {
+				continue
+			}
+			msg := is.Msg
+			if is.PR != "" {
+				msg = is.PR + ": " + msg
+			}
+			warns = append(warns, fmt.Sprintf("phase %d: %s", in.Meta.Phase, msg))
+		}
+	}
+	if len(warns) > 0 {
+		b.WriteString("\n## Warnings\n\n")
+		for _, w := range warns {
+			fmt.Fprintf(&b, "- %s\n", w)
+		}
+	}
+
+	b.WriteString("\n## Epic LOG since the last epic handoff\n\n")
+	n := 0
+	start := 0
+	for i := len(log) - 1; i >= 0; i-- {
+		if log[i].Type == "handoff" {
+			start = i + 1
+			break
+		}
+	}
+	for _, le := range log[start:] {
+		if le.Type == "handoff" {
+			continue
+		}
+		n++
+		at := "?"
+		if !le.At.IsZero() {
+			at = le.At.Format("2006-01-02 15:04")
+		}
+		line := fmt.Sprintf("- %s · %s · %s", at, le.Type, le.By)
+		if le.Body != "" {
+			line += ": " + strings.Join(strings.Fields(le.Body), " ")
+		}
+		b.WriteString(line + "\n")
+	}
+	if n == 0 {
+		b.WriteString("nothing\n")
+	}
+
+	if t := trimNotes(notes); t != "" {
+		fmt.Fprintf(&b, "\n%s\n\n%s\n", handoffNotesHeading, t)
+	}
+
+	fmt.Fprintf(&b, "\n%s\n\n- %s\n- %s\n", handoffReadHeading, e.EpicPath(), e.LogPath())
+	for _, in := range phases {
+		fmt.Fprintf(&b, "- %s\n", in.PlanPath())
+	}
+	fmt.Fprintf(&b, "\n%s\n", HandoffRecordLine)
+	return b.String()
+}
+
+// EpicSummary is the short epic context a phase handoff carries: the Goal,
+// the Cross-phase decisions and the phase table.
+func EpicSummary(e *plan.Epic, phases []*plan.Initiative) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Epic: %s\n\n", e.Slug)
+	for _, sec := range []string{"Goal", "Cross-phase decisions"} {
+		if txt := plan.EpicSection(e.Body(), sec); txt != "" {
+			fmt.Fprintf(&b, "**%s**\n\n%s\n\n", sec, txt)
+		}
+	}
+	b.WriteString(epicPhaseTable(e, phases))
+	fmt.Fprintf(&b, "\nEPIC.md: %s\n", e.EpicPath())
+	return b.String()
+}
+
+// epicPhaseTable is the phase table: one row per EPIC.md phase, with the
+// anchor and PR count read from the matching loaded initiative.
+func epicPhaseTable(e *plan.Epic, phases []*plan.Initiative) string {
+	var b strings.Builder
+	if len(e.Meta.Phases) == 0 {
+		return "no phases\n"
+	}
+	b.WriteString("| Phase | Initiative | Title | Anchor | PRs |\n|---|---|---|---|---|\n")
+	for _, p := range e.Meta.Phases {
+		anchor, prs := "?", "missing"
+		for _, in := range phases {
+			if in != nil && in.Name == p.Initiative {
+				anchor, prs = in.Meta.Anchor, fmt.Sprintf("%d", len(in.PRs))
+				if anchor == "" {
+					anchor = "-"
+				}
+				break
+			}
+		}
+		fmt.Fprintf(&b, "| %d | %s | %s | %s | %s |\n", p.Phase, esc(p.Initiative), esc(p.Title), esc(anchor), prs)
+	}
+	return b.String()
 }
