@@ -61,7 +61,10 @@ section.tree { margin-top: 16px; background: var(--panel); border: 1px solid var
 section.tree h2, .index h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 .index ul { list-style: none; padding: 0; margin: 0; }
 .index details.archived { margin-top: 18px; }
-.index details.archived summary { text-transform: uppercase; }
+.index details.archived > summary { text-transform: uppercase; }
+.index details.repo { margin-bottom: 14px; }
+.index details.repo > summary { cursor: pointer; font-weight: 600; font-size: 13px; margin: 6px 0; }
+.index .repo-sum { margin: 0 0 8px 14px; color: var(--muted); }
 .index li { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; }
 .index a { color: var(--accent); text-decoration: none; font-weight: 600; }
 .empty { color: var(--muted); padding: 20px; }
@@ -380,23 +383,57 @@ window.PRSTK = {{.Config}};
 
   const enc = (key) => key.split("/").map(encodeURIComponent).join("/");
 
+  // groupByRepo buckets entries by repo_key. The label is the first repo in the
+  // owner/name form; a legacy archive without frontmatter only has the key.
+  function groupByRepo(items) {
+    const m = new Map();
+    for (const i of items) {
+      let g = m.get(i.repo_key);
+      if (!g) m.set(i.repo_key, (g = { key: i.repo_key, label: "", items: [] }));
+      if (!g.label && (i.repo || "").includes("/")) g.label = i.repo;
+      g.items.push(i);
+    }
+    const groups = [...m.values()];
+    groups.forEach((g) => {
+      g.label = g.label || g.key;
+      const dates = g.items.map((i) => i.date).filter(Boolean).sort();
+      g.first = dates[0] || "";
+      g.last = dates[dates.length - 1] || "";
+      g.prs = g.items.reduce((n, i) => n + (i.legacy ? 0 : i.prs || 0), 0);
+    });
+    return groups;
+  }
+
+  const byLabel = (a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
   function renderIndex(list, archived) {
     $("#title").textContent = "prstk boards";
     $("#meta").textContent = `${list.length} active · ${archived.length} archived`;
+    const active = groupByRepo(list).sort(byLabel);
+    // newest activity first; repos with no dated archive go last, by label
+    const arch = groupByRepo(archived).sort((a, b) =>
+      a.last && b.last ? (a.last < b.last ? 1 : a.last > b.last ? -1 : byLabel(a, b)) : a.last ? -1 : b.last ? 1 : byLabel(a, b));
+    const range = (g) => (!g.first ? "" : g.first === g.last ? g.first : `${g.first} – ${g.last}`);
     rerender(() => $("#main").replaceChildren(h("div", { class: "index" },
       h("h2", null, "Active initiatives"),
-      list.length
-        ? h("ul", null, list.map((i) => h("li", null,
-            h("a", { href: "/i/" + enc(i.key) + "/" }, i.initiative), " ",
-            h("span", { class: "meta" }, `${i.repo} · ${i.dir} · ${i.prs} PRs · ${i.slots}/${i.max_workers} slots`))))
+      active.length
+        ? active.map((g) => h("details", { class: "repo", "data-sec": "idx-active-" + g.key, open: "" },
+            h("summary", null, `${g.label} · ${g.items.length} active`),
+            h("ul", null, g.items.map((i) => h("li", null,
+              h("a", { href: "/i/" + enc(i.key) + "/" }, i.initiative), " ",
+              h("span", { class: "meta" }, `${i.dir} · ${i.prs} PRs · ${i.slots}/${i.max_workers} slots`))))))
         : h("div", { class: "empty" }, "No active initiatives under ~/.pr-plans."),
       h("details", { class: "sec archived", "data-sec": "archived", open: "" },
         h("summary", null, `Archived (${archived.length})`),
-        h("div", { class: "body" }, archived.length
-          ? h("ul", null, archived.map((i) => h("li", null,
-              // legacy keys name a file (no trailing slash); dir archives are boards
-              h("a", { href: "/a/" + enc(i.key) + (i.legacy ? "" : "/") }, i.initiative), " ",
-              h("span", { class: "meta" }, sep([i.repo, i.dir, i.legacy ? h("span", { class: "badge" }, "legacy") : `${i.prs} PRs`])))))
+        h("div", { class: "body" }, arch.length
+          ? arch.map((g) => h("details", { class: "repo", "data-sec": "idx-archived-" + g.key, open: "" },
+              h("summary", null, `${g.label} · ${plural(g.items.length, "initiative", "initiatives")}`),
+              h("div", { class: "meta repo-sum" }, sep([plural(g.prs, "PR", "PRs"), range(g)])),
+              h("ul", null, g.items.map((i) => h("li", null,
+                // legacy keys name a file (no trailing slash); dir archives are boards
+                h("a", { href: "/a/" + enc(i.key) + (i.legacy ? "" : "/") }, i.initiative), " ",
+                h("span", { class: "meta" }, sep([i.dir, i.legacy ? h("span", { class: "badge" }, "legacy") : `${i.prs} PRs`])))))))
           : h("div", { class: "empty" }, "Nothing archived yet. prstk teardown archives a finished initiative here."))))));
   }
 
