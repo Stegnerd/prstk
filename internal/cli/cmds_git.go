@@ -38,6 +38,10 @@ func cmdAssign(a *App, id, worker string, ignoreConflicts bool) error {
 	if worker == "" {
 		return usageError{"--worker is required"}
 	}
+	return a.withEpicLock(func() error { return assignLocked(a, id, worker, ignoreConflicts) })
+}
+
+func assignLocked(a *App, id, worker string, ignoreConflicts bool) error {
 	return a.mutate(func(in *plan.Initiative) (string, error) {
 		p := in.PR(id)
 		if p == nil {
@@ -55,7 +59,13 @@ func cmdAssign(a *App, id, worker string, ignoreConflicts bool) error {
 		default:
 			why := string(p.Status)
 			if p.Status == plan.Planned {
-				if par := in.PR(p.Parent); par != nil {
+				if ra := in.AnchorOf(p); ra != nil {
+					if prob := ra.Problem(in); prob != "" {
+						why = "not ready: " + prob
+					} else {
+						why = fmt.Sprintf("not ready: anchor %s is %s", ra.Ref(), ra.Spec.Status)
+					}
+				} else if par := in.PR(p.Parent); par != nil {
 					why = fmt.Sprintf("not ready: parent %s is %s", p.Parent, par.Status)
 				} else {
 					why = fmt.Sprintf("parent %q doesn't exist", p.Parent)
@@ -68,8 +78,14 @@ func cmdAssign(a *App, id, worker string, ignoreConflicts bool) error {
 			if err := in.PhaseGate(); err != nil {
 				return "", fmt.Errorf("%s can't be assigned: %w", id, err)
 			}
-			if in.SlotsUsed() >= in.MaxWorkers() {
-				return "", fmt.Errorf("no free slot (%d/%d used)", in.SlotsUsed(), in.MaxWorkers())
+			// In an epic the cap is epic-wide; --ignore-conflicts never
+			// bypasses it.
+			used, limit, err := in.EpicSlots()
+			if err != nil {
+				return "", fmt.Errorf("%s can't be assigned: counting worker slots: %w", id, err)
+			}
+			if used >= limit {
+				return "", fmt.Errorf("no free slot (%s)", in.SlotsText())
 			}
 			if b := in.ConflictBlocker(p); b != "" && !ignoreConflicts {
 				return "", fmt.Errorf("%s conflicts_with %s, which is active (%s); wait, or pass --ignore-conflicts", id, b, in.PR(b).Status)
@@ -118,7 +134,33 @@ func cmdAssign(a *App, id, worker string, ignoreConflicts bool) error {
 	})
 }
 
-// ensureBranch creates p's local branch from its parent's branch, or from
+// withEpicLock runs fn holding the epic's lock when the current initiative
+// is an active epic phase, so the epic-wide slot count can't race with an
+// assign in another phase. Lock order: epic, then initiative (fn's mutate).
+// Anything it can't resolve is left for fn to report.
+func (a *App) withEpicLock(fn func() error) error {
+	dir, err := a.resolve()
+	if err != nil {
+		return fn()
+	}
+	in, err := plan.LoadInitiative(dir)
+	if err != nil || !in.InEpic() || in.Archived() {
+		return fn()
+	}
+	e, err := in.Epic()
+	if err != nil {
+		return fn() // PhaseGate reports the missing epic
+	}
+	lock, err := plan.AcquireLock(e.LockPath(), 30*time.Second)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	return fn()
+}
+
+// ensureBranch creates p's local branch from its parent's branch (for a root
+// of phase n ≥ 2, the live anchor's branch in phase n-1), or from
 // origin/<base> when it has no unmerged parent. Once the branch exists it
 // always sets the upstream to origin/<branch>, so a worker's plain
 // `git push` works before the remote branch exists.
@@ -137,18 +179,22 @@ func (a *App) createBranch(in *plan.Initiative, repo string, p *plan.Spec) error
 		_, err := a.Git.Run(repo, "fetch", "origin", p.Branch+":"+p.Branch)
 		return err
 	}
-	var start string
-	par := in.PR(p.Parent)
-	if par != nil && par.Status != plan.Merged {
-		if !a.Git.LocalBranchExists(repo, par.Branch) {
-			if !a.Git.RemoteBranchExists(repo, par.Branch) {
-				return fmt.Errorf("parent branch %s doesn't exist yet", par.Branch)
+	var start, upBranch, what string
+	if par := in.PR(p.Parent); par != nil && par.Status != plan.Merged {
+		upBranch, what = par.Branch, "parent"
+	} else if ra := in.AnchorOf(p); ra.Live() {
+		upBranch, what = ra.Spec.Branch, "anchor "+ra.Ref()
+	}
+	if upBranch != "" {
+		if !a.Git.LocalBranchExists(repo, upBranch) {
+			if !a.Git.RemoteBranchExists(repo, upBranch) {
+				return fmt.Errorf("%s branch %s doesn't exist yet", what, upBranch)
 			}
-			if _, err := a.Git.Run(repo, "fetch", "origin", par.Branch+":"+par.Branch); err != nil {
+			if _, err := a.Git.Run(repo, "fetch", "origin", upBranch+":"+upBranch); err != nil {
 				return err
 			}
 		}
-		start = par.Branch
+		start = upBranch
 	} else {
 		base := in.Meta.BaseBranch
 		if _, err := a.Git.Run(repo, "fetch", "origin", base); err != nil {

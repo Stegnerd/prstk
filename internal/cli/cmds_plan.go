@@ -377,7 +377,11 @@ func cmdNext(a *App) error {
 		if free == 0 {
 			why = "no free slots"
 		}
-		a.out("none · %s (%d/%d used)", why, in.SlotsUsed(), in.MaxWorkers())
+		if _, _, err := in.EpicSlots(); err != nil {
+			a.out("none · can't count worker slots: %v", err)
+			return nil
+		}
+		a.out("none · %s (%s)", why, in.SlotsText())
 		return nil
 	}
 	for _, c := range cands {
@@ -407,6 +411,10 @@ func cmdShow(a *App, id string) error {
 		"spec": p.SpecPath(), "notes": p.NotesPath(), "worktree": wt,
 		"evidence": p.Evidence, "evidence_dir": p.EvidenceDir(),
 	}
+	anchor := anchorLine(in, p)
+	if anchor != "" {
+		v["anchor"] = anchor
+	}
 	if a.jsonOut {
 		return a.printJSON(v)
 	}
@@ -417,6 +425,9 @@ func cmdShow(a *App, id string) error {
 	lines := [][2]string{
 		{"id", p.ID}, {"title", p.Title}, {"status", fmt.Sprintf("%s (%s)", render.DisplayStatus(in, p), plan.Ago(a.Now(), p.StatusSince))},
 		{"parent", parent}, {"model", p.Model}, {"branch", p.Branch}, {"base", in.BaseFor(p)},
+	}
+	if anchor != "" {
+		lines = append(lines, [2]string{"anchor", anchor})
 	}
 	if p.BlockedReason != "" {
 		lines = append(lines, [2]string{"reason", p.BlockedReason})
@@ -444,6 +455,22 @@ func cmdShow(a *App, id string) error {
 		a.out("%-10s %s", l[0], l[1])
 	}
 	return nil
+}
+
+// anchorLine is show's anchor for a root of phase n ≥ 2: "<n-1>/<id>
+// (<status>)", with "merged" once phase n-1 is archived; or why there is
+// none. "" for any other PR.
+func anchorLine(in *plan.Initiative, p *plan.Spec) string {
+	ra := in.AnchorOf(p)
+	switch {
+	case ra == nil:
+		return ""
+	case ra.Spec == nil:
+		return "none · " + ra.Problem(in)
+	case ra.Landed && ra.Spec.Status != plan.Merged:
+		return fmt.Sprintf("%s (%s, phase %d archived)", ra.Ref(), ra.Spec.Status, ra.Phase)
+	}
+	return fmt.Sprintf("%s (%s)", ra.Ref(), ra.Spec.Status)
 }
 
 func cmdStatus(a *App, id, status, reason string) error {
