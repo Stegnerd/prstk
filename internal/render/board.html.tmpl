@@ -147,6 +147,33 @@ table.utable tr.total td { font-weight: 600; border-bottom: 0; }
 table.utable tr.empty td { color: var(--muted); }
 table.utable.models { width: auto; margin-top: 10px; }
 .unote { margin: 8px 0 0; font-size: 11px; color: var(--muted); }
+.epicline a { color: var(--accent); text-decoration: none; }
+.index li.epic { padding-bottom: 4px; }
+.index li.epic ul { margin: 8px 0 4px 18px; }
+.index li.epic li { background: var(--lane); margin-bottom: 6px; padding: 7px 10px; }
+.index li.epic li a { font-weight: 500; }
+.goal { margin: 0 0 12px; padding: 8px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+.phases { display: grid; gap: 8px; max-width: 980px; }
+.phase { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.phase.isstale { border-color: var(--warn); }
+.phase .phead { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.phase .pnum { font-family: ui-monospace, Menlo, monospace; font-weight: 600; }
+.phase .ptitle { font-weight: 600; }
+.phase a { color: var(--accent); text-decoration: none; }
+.phase .psub { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; color: var(--muted); font-size: 12px; }
+.phase .perr { color: var(--bad); margin-top: 4px; font-size: 12px; }
+.bar { display: flex; height: 10px; margin-top: 8px; border-radius: 999px; overflow: hidden; background: var(--lane);
+  border: 1px solid var(--line); }
+.bar .seg { min-width: 0; }
+.seg.merged, .dot.merged { background: var(--good); }
+.seg.awaiting, .dot.awaiting { background: var(--accent); }
+.seg.review, .dot.review { background: var(--chip-ink); }
+.seg.progress, .dot.progress { background: var(--warn); }
+.seg.planned, .dot.planned { background: color-mix(in srgb, var(--muted) 45%, transparent); }
+.legend { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 5px; font-size: 11px; color: var(--muted); }
+.legend .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+.badge.stale { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
 </style>
 </head>
 <body>
@@ -330,11 +357,24 @@ window.PRSTK = {{.Config}};
       evThumbs(c.evidence));
   }
 
+  // epicLine and epicStacks are the phase board's header lines for an epic
+  // phase; the static board.html has no epic pages to link to.
+  const link = (href, ...kids) => (href && !C.static ? h("a", { href }, kids) : h("span", null, kids));
+  function epicLine(e) {
+    if (!e) return null;
+    return h("span", { class: "epicline" }, "epic ", link(e.href, e.slug), ` · phase ${e.phase}` + (e.phases ? ` of ${e.phases}` : ""));
+  }
+  function epicStacks(e) {
+    if (!e || !e.anchor) return null;
+    return h("span", { class: "epicline" }, `stacks on phase ${e.anchor_phase} / `, link(e.anchor_href, e.anchor));
+  }
+
   function render(d) {
     lastData = d;
     document.title = `${d.initiative} · prstk`;
     $("#title").textContent = d.initiative;
     $("#meta").replaceChildren(...sep([archivedBadge(), d.repo, h("span", null, "base ", h("b", null, d.base)), d.dir,
+      epicLine(d.epic), epicStacks(d.epic),
       C.base ? h("a", { href: logURL() }, "log") : null,
       C.static ? null : h("a", { href: "/" }, "all initiatives")]));
 
@@ -407,22 +447,48 @@ window.PRSTK = {{.Config}};
   const byLabel = (a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-  function renderIndex(list, archived) {
+  const pageIdx = (i) => h("li", null,
+    h("a", { href: "/i/" + enc(i.key) + "/" }, i.initiative), " ",
+    h("span", { class: "meta" }, `${i.dir} · ${i.prs} PRs · ${i.slots}/${i.max_workers} slots`));
+
+  // epicIdx is one epic entry with its active phase initiatives under it.
+  function epicIdx(e, phases) {
+    return h("li", { class: "epic" },
+      h("a", { href: "/e/" + enc(e.key) + "/" }, e.epic), " ", h("span", { class: "badge" }, "epic"), " ",
+      h("span", { class: "meta" }, sep([`${plural(e.phases, "phase", "phases")}`, `merged ${e.merged}/${e.total}`, `${e.slots}/${e.max_workers} slots`,
+        e.stale ? h("span", { class: "badge stale" }, `${e.stale} stale`) : null])),
+      phases.length ? h("ul", null, phases.map((i) => h("li", null,
+        h("span", { class: "meta" }, `phase ${i.phase} · `),
+        h("a", { href: "/i/" + enc(i.key) + "/" }, i.initiative), " ",
+        h("span", { class: "meta" }, `${i.dir} · ${i.prs} PRs`)))) : null);
+  }
+
+  function renderIndex(list, archived, epics) {
     $("#title").textContent = "prstk boards";
     $("#meta").textContent = `${list.length} active · ${archived.length} archived`;
     const active = groupByRepo(list).sort(byLabel);
+    // a repo whose only active work is an epic with no live phases still lists the epic
+    for (const e of epics) {
+      if (!active.some((g) => g.key === e.repo_key)) active.push({ key: e.repo_key, label: e.repo || e.repo_key, items: [] });
+    }
+    active.sort(byLabel);
     // newest activity first; repos with no dated archive go last, by label
     const arch = groupByRepo(archived).sort((a, b) =>
       a.last && b.last ? (a.last < b.last ? 1 : a.last > b.last ? -1 : byLabel(a, b)) : a.last ? -1 : b.last ? 1 : byLabel(a, b));
     const range = (g) => (!g.first ? "" : g.first === g.last ? g.first : `${g.first} – ${g.last}`);
+    // an epic's phases nest under it; a phase whose epic is gone stays top-level
+    const activeGroup = (g) => {
+      const eps = epics.filter((e) => e.repo_key === g.key);
+      const nested = (e) => g.items.filter((i) => i.epic === e.epic).sort((a, b) => a.phase - b.phase);
+      const loose = g.items.filter((i) => !eps.some((e) => e.epic === i.epic));
+      return h("details", { class: "repo", "data-sec": "idx-active-" + g.key, open: "" },
+        h("summary", null, eps.length ? `${g.label} · ${plural(eps.length, "epic", "epics")}` + (loose.length ? ` · ${loose.length} active` : "") : `${g.label} · ${g.items.length} active`),
+        h("ul", null, eps.map((e) => epicIdx(e, nested(e))), loose.map(pageIdx)));
+    };
     rerender(() => $("#main").replaceChildren(h("div", { class: "index" },
       h("h2", null, "Active initiatives"),
       active.length
-        ? active.map((g) => h("details", { class: "repo", "data-sec": "idx-active-" + g.key, open: "" },
-            h("summary", null, `${g.label} · ${g.items.length} active`),
-            h("ul", null, g.items.map((i) => h("li", null,
-              h("a", { href: "/i/" + enc(i.key) + "/" }, i.initiative), " ",
-              h("span", { class: "meta" }, `${i.dir} · ${i.prs} PRs · ${i.slots}/${i.max_workers} slots`))))))
+        ? active.map(activeGroup)
         : h("div", { class: "empty" }, "No active initiatives under ~/.pr-plans."),
       h("details", { class: "sec archived", "data-sec": "archived", open: "" },
         h("summary", null, `Archived (${archived.length})`),
@@ -435,6 +501,46 @@ window.PRSTK = {{.Config}};
                 h("a", { href: "/a/" + enc(i.key) + (i.legacy ? "" : "/") }, i.initiative), " ",
                 h("span", { class: "meta" }, sep([i.dir, i.legacy ? h("span", { class: "badge" }, "legacy") : `${i.prs} PRs`])))))))
           : h("div", { class: "empty" }, "Nothing archived yet. prstk teardown archives a finished initiative here."))))));
+  }
+
+  // ---- epic page ----
+
+  // wall is "2026-12-15 14:30" from an RFC 3339 time, in the server's offset.
+  const wall = (iso) => (iso && !iso.startsWith("0001") ? iso.slice(0, 10) + " " + iso.slice(11, 16) : "?");
+
+  function phaseRow(p) {
+    const segs = p.bar.filter((b) => b.n > 0);
+    const bar = p.total || segs.length
+      ? [h("div", { class: "bar", role: "img", "aria-label": `${p.merged} of ${p.total} merged` },
+          segs.map((b) => h("span", { class: "seg " + b.key, style: `flex: ${b.n | 0} 0 0`, title: `${b.label}: ${b.n}` }))),
+        h("div", { class: "legend" }, segs.map((b) => h("span", null, h("span", { class: "dot " + b.key }), `${b.n} ${b.label}`)))]
+      : h("div", { class: "psub" }, "no PRs yet");
+    return h("div", { class: "phase" + (p.stale ? " isstale" : ""), id: "phase-" + (p.phase | 0) },
+      h("div", { class: "phead" },
+        h("span", { class: "pnum" }, "phase " + p.phase),
+        h("span", { class: "ptitle" }, p.title || p.initiative),
+        p.archived ? [h("span", { class: "badge" }, "archived"), h("a", { href: p.href }, "archive page")] : h("a", { href: p.href }, "board"),
+        p.stale ? h("span", { class: "badge stale", title: p.stale_reason }, "stale") : null,
+        p.stale ? h("span", { class: "muted" }, sep([`since ${wall(p.stale_since)}`, p.stale_reason || "no reason recorded"])) : null),
+      h("div", { class: "psub" },
+        p.anchor ? h("span", null, "stacks on ", p.anchor_href ? h("a", { href: p.anchor_href }, `phase ${p.anchor_phase} / ${p.anchor}`) : `phase ${p.anchor_phase} / ${p.anchor}`,
+          p.anchor_pr ? ` #${p.anchor_pr}` : null) : null,
+        p.phase > 1 && !p.anchor ? h("span", null, "no anchor set") : null,
+        h("span", null, `merged ${p.merged}/${p.total}`)),
+      p.error ? h("div", { class: "perr" }, p.error) : null,
+      bar);
+  }
+
+  let lastEpic = null;
+  function renderEpic(d) {
+    lastEpic = d;
+    document.title = `${d.slug} · prstk`;
+    $("#title").textContent = d.slug;
+    $("#meta").replaceChildren(...sep([h("span", { class: "badge" }, "epic"), d.repo, h("span", null, "base ", h("b", null, d.base)),
+      `slots ${d.slots_used}/${d.max_workers}`, `merged ${d.merged}/${d.total}`, h("a", { href: "/" }, "all initiatives")]));
+    rerender(() => $("#main").replaceChildren(
+      d.goal ? h("p", { class: "goal" }, d.goal) : "",
+      d.phases.length ? h("div", { class: "phases" }, d.phases.map(phaseRow)) : h("div", { class: "empty" }, "No phases yet — prstk epic phase.")));
   }
 
   // ---- log entries (PR page and log page) ----
@@ -577,11 +683,13 @@ window.PRSTK = {{.Config}};
     // The index lists archives from a sibling endpoint so /api/initiatives
     // keeps its array shape for other consumers; a failure there only hides
     // the Archived section's contents.
-    const [r, ar] = await Promise.all([fetch(C.api, { cache: "no-store" }),
-      C.index ? fetch("/api/archives", { cache: "no-store" }).catch(() => null) : null]);
+    const [r, ar, er] = await Promise.all([fetch(C.api, { cache: "no-store" }),
+      C.index ? fetch("/api/archives", { cache: "no-store" }).catch(() => null) : null,
+      C.index ? fetch("/api/epics", { cache: "no-store" }).catch(() => null) : null]);
     if (!r.ok) { $("#main").replaceChildren(h("div", { class: "empty" }, await r.text())); return; }
     const d = await r.json();
-    if (C.index) renderIndex(d, ar && ar.ok ? await ar.json() : []);
+    if (C.index) renderIndex(d, ar && ar.ok ? await ar.json() : [], er && er.ok ? await er.json() : []);
+    else if (C.view === "epic") renderEpic(d);
     else if (C.view === "legacy") renderLegacy(d);
     else if (C.view === "pr") renderPR(d);
     else if (C.view === "log") renderLog(d);
@@ -599,7 +707,9 @@ window.PRSTK = {{.Config}};
     es.onmessage = (e) => {
       const key = e.data;
       const mine = C.key || (lastData && lastData.key);
-      if (C.index || !mine || key === mine || key === "*") load();
+      // epic page: its own EPIC.md ("e/…") or any of its phases' boards
+      const phase = C.view === "epic" && lastEpic && lastEpic.phases.some((p) => p.key === key);
+      if (C.index || !mine || key === mine || key === "*" || phase || key.startsWith("e/")) load();
     };
   }
 })();
