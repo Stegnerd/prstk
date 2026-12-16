@@ -390,7 +390,21 @@ prstk epic next checkout
 prstk --initiative "$P2" assign 01 --worker w-04
 ```
 
-In practice you don't type these: the director does, and you answer its questions, review and merge. What you will see differs from a single stack in a few places:
+In practice you don't type these: the director does, and you answer its questions, review and merge. This is what the board shows for a three-phase epic (sample data: phase 3 is marked stale):
+
+![Board index: the checkout-rewrite epic with its three phases listed under it](docs/images/epic-index.png)
+
+The index lists one entry per epic, with its phases under it.
+
+![Epic page: three phases with anchors, progress bars and a stale badge on phase 3](docs/images/epic-page.png)
+
+The epic page shows each phase with its anchor, progress and stale state.
+
+![Phase 2's board, with the epic line and the "stacks on phase 1 / 02" line in the header](docs/images/epic-phase-board.png)
+
+A phase's own board is the usual board, plus a header line naming the epic and the anchor it stacks on.
+
+What you will see differs from a single stack in a few places:
 
 - **The board.** `prstk board --serve` shows one entry per epic on the index, with its phases under it. The epic page (`/e/<repo>/<epic>/`) lists the phases in order, each with its anchor, a progress bar and a `stale` badge when the director has marked it for re-planning. A phase's own board has a header line `epic checkout · phase 2 of 2` and `stacks on phase 1 / 02`.
 - **Merge order.** A phase-2 root PR shows `⏳ merge after #N (phase 1)` until the anchor is merged. Merge phase 1 from the bottom up through the anchor, then tell the director `merged #N` for each; when the anchor merges, `prstk merged` retargets phase 2's open root PRs to the base branch and says so.
