@@ -132,7 +132,11 @@ func (a *App) handoffView(in *plan.Initiative) (string, error) {
 			saved += fmt.Sprintf("; %d LOG entries since", since)
 		}
 	}
-	return render.Handoff(in, render.HandoffOpts{Now: a.Now(), Notes: notes, Saved: saved}), nil
+	out := render.Handoff(in, render.HandoffOpts{Now: a.Now(), Notes: notes, Saved: saved})
+	if sum := epicSummaryFor(in); sum != "" {
+		out += "\n" + sum
+	}
+	return out, nil
 }
 
 // hookInput is the part of Claude Code's SessionStart hook JSON prstk uses;
@@ -176,6 +180,10 @@ func cmdHandoffHook(a *App) error {
 	in, err = a.hookLoad(dir, hi.SessionID, jsonOK)
 	if err != nil {
 		(&plan.Initiative{Dir: dir}).Verbose("handoff --hook: %v", err)
+		return nil
+	}
+	if txt := epicResume(in); txt != "" {
+		fmt.Fprint(a.Stdout, txt)
 		return nil
 	}
 	out, err := a.handoffView(in)
