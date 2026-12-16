@@ -116,6 +116,7 @@ func (in *Initiative) Validate(now time.Time) []Issue {
 			seen[cur.ID] = true
 		}
 	}
+	out = append(out, in.epicIssues()...)
 	if n := in.SlotsUsed(); n > in.MaxWorkers() {
 		e("", "%d PRs hold worker slots, max_workers is %d", n, in.MaxWorkers())
 	}
