@@ -170,6 +170,8 @@ func TestEpicReplanAndReviewed(t *testing.T) {
 	if got := e.run("next", beta); !strings.Contains(got, "01 one · new") {
 		t.Fatalf("next after reviewed: %s", got)
 	}
+	// the anchor (alpha 02) must exist on origin before the phase can be assigned
+	git(t, e.repo, "push", "origin", "develop:refs/heads/prstk/alpha/02-two")
 	if out := e.run("assign", "01", "--worker", "w1", beta); strings.Contains(out, "stale") {
 		t.Fatalf("assign: %s", out)
 	}
